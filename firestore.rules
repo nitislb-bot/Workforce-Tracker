@@ -1,0 +1,240 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Allow read for connection testing
+    match /_connection_test_/{docId} {
+      allow read: if true;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+    
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+    
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    
+    function isAdmin() {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') || 
+        (request.auth.token.email.lower() == "nitislb@slb.com") ||
+        (request.auth.token.email.lower() == "nitislb@gmail.com")
+      );
+    }
+
+    function isSupervisor() {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supervisor' || 
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'hse-officer' || 
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supplier-admin' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )) || 
+        isAdmin()
+      );
+    }
+
+    function isWorker() {
+      return isAuthenticated() && (
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'worker' || 
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'third-party' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supervisor' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+        )) || 
+        isAdmin()
+      );
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == request.auth.uid;
+    }
+    
+    function uidNotModified() {
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function isValidDateString(dateStr) {
+      return dateStr is string && (dateStr == "" || dateStr.matches("^\\d{4}-\\d{2}-\\d{2}$"));
+    }
+    
+    function isValidDateTimeString(dateStr) {
+      return dateStr is string && (dateStr == "" || dateStr.matches("^\\d{4}-\\d{2}-\\d{2}T.*$") || dateStr.matches("^\\d{2}:\\d{2}$"));
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+    function isValidUser(data) {
+      return data.uid is string && data.uid.size() > 0 &&
+             data.name is string && data.name.size() > 0 &&
+             data.email is string && data.email.size() > 0 &&
+             data.role in ['worker', 'supervisor', 'admin', 'third-party', 'hse-officer', 'supplier-admin'] &&
+             (!('position' in data) || data.position is string) &&
+             (!('company' in data) || data.company is string) &&
+             (!('status' in data) || data.status in ['offline', 'working', 'break', 'emergency']) &&
+             (!('location' in data) || data.location is map) &&
+             (!('steps' in data) || data.steps is number) &&
+             (!('lastHeartbeat' in data) || data.lastHeartbeat is string) &&
+             data.createdAt is string;
+    }
+
+    function isValidAsset(data) {
+      return data.name is string && data.name.size() > 0 &&
+             data.type is string && data.type.size() > 0 &&
+             data.status in ['available', 'in-use', 'maintenance', 'retired'] &&
+             (!('serialNumber' in data) || data.serialNumber is string) &&
+             (!('lastInspectionDate' in data) || data.lastInspectionDate is string) &&
+             (!('nextInspectionDate' in data) || data.nextInspectionDate is string) &&
+             data.createdAt is string;
+    }
+
+    function isValidTask(data) {
+      return data.title is string && data.title.size() > 0 &&
+             (!('description' in data) || data.description is string) &&
+             (!('assignedTo' in data) || data.assignedTo is string) &&
+             (!('assignedBy' in data) || data.assignedBy is string) &&
+             isValidDateString(data.date) &&
+             (!('startTime' in data) || isValidDateTimeString(data.startTime)) &&
+             (!('endTime' in data) || isValidDateTimeString(data.endTime)) &&
+             (!('endDate' in data) || isValidDateString(data.endDate)) &&
+             (!('company' in data) || data.company is string) &&
+             data.status in ['pending', 'in-progress', 'completed', 'verified', 'rejected'] &&
+             (!('priority' in data) || data.priority in ['Low', 'Medium', 'High']) &&
+             (!('assetIds' in data) || data.assetIds is list) &&
+             (!('isOutsourced' in data) || data.isOutsourced is bool) &&
+             (!('isSoloTask' in data) || data.isSoloTask is bool) &&
+             (!('steps' in data) || data.steps is list) &&
+             (!('completionNote' in data) || data.completionNote is string) &&
+             (!('completionNotes' in data) || data.completionNotes is string) &&
+             (!('completedAt' in data) || data.completedAt is string) &&
+             (!('lifesavingRulesChecked' in data) || data.lifesavingRulesChecked is bool) &&
+             (!('methodVerified' in data) || data.methodVerified is bool) &&
+             (!('excelChecklist' in data) || data.excelChecklist is list) &&
+             (!('checkedRules' in data) || data.checkedRules is list) &&
+             (!('ruleComments' in data) || data.ruleComments is map) &&
+             (!('startLocation' in data) || data.startLocation is map) &&
+             (!('acceptanceLocation' in data) || data.acceptanceLocation is map) &&
+             data.createdAt is string;
+    }
+
+    function isValidWorkSession(data) {
+      return data.userId is string && data.userId.size() > 0 &&
+             data.userName is string && data.userName.size() > 0 && data.userName.size() < 100 &&
+             isValidDateString(data.date) &&
+             isValidDateTimeString(data.startTime) &&
+             (!('endTime' in data) || isValidDateTimeString(data.endTime)) &&
+             data.totalDistance is number && data.totalDistance >= 0 &&
+             data.status in ['active', 'completed'];
+    }
+
+    function isValidWorkZone(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() < 200 &&
+             (!('description' in data) || (data.description is string && data.description.size() < 2000)) &&
+             data.points is list && data.points.size() >= 3 &&
+             data.createdAt is string;
+    }
+
+    function isValidFeedback(data) {
+      return data.userId is string && data.userId.size() > 0 &&
+             data.userName is string && data.userName.size() > 0 &&
+             data.type in ['safety', 'equipment', 'process', 'other'] &&
+             data.description is string && data.description.size() > 0 &&
+             data.status in ['pending', 'reviewed', 'resolved'] &&
+             data.createdAt is string &&
+             (!('taskId' in data) || data.taskId is string) &&
+             (!('taskTitle' in data) || data.taskTitle is string) &&
+             (!('company' in data) || data.company is string);
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+    match /users/{userId} {
+      // Anyone authenticated can read user profiles (needed for supervisors to see workers, workers to see supervisors)
+      allow read: if isAuthenticated();
+      
+      // Users can create their own profile. Role is set at creation. Admin can create any user.
+      allow create: if (isOwner(userId) || isAdmin() || isSupervisor()) && 
+                    hasRequiredFields(['uid', 'name', 'email', 'role', 'createdAt']) && 
+                    isValidUser(request.resource.data) && 
+                    (isAdmin() || isSupervisor() || uidUnchanged());
+      
+      // Users can update their own profile (status, location, heartbeat). Admin and supervisor can update anything.
+      // Specific emails can update their own role to the designated role.
+      allow update: if (isOwner(userId) || isAdmin() || isSupervisor()) && 
+                    isValidUser(request.resource.data) && 
+                    (isAdmin() || isSupervisor() || uidNotModified());
+      
+      allow delete: if isAdmin() || isSupervisor();
+      
+      match /locationHistory/{locationId} {
+        allow read: if isAuthenticated() && (isOwner(userId) || isSupervisor() || isAdmin());
+        allow create: if isOwner(userId) && hasRequiredFields(['lat', 'lng', 'timestamp']);
+      }
+    }
+
+    match /tasks/{taskId} {
+      // Authenticated users can read tasks
+      allow read: if isAuthenticated();
+      
+      // Only supervisors can create tasks
+      allow create: if isSupervisor() && hasRequiredFields(['title', 'assignedTo', 'assignedBy', 'date', 'status', 'createdAt']) && isValidTask(request.resource.data) && request.resource.data.assignedBy == request.auth.uid;
+      
+      // Supervisors can update any task. Workers can update tasks assigned to them (e.g. change status), or claim company tasks.
+      allow update: if isAuthenticated() && isValidTask(request.resource.data) && (
+        isSupervisor() || 
+        (isWorker() && resource.data.assignedTo == request.auth.uid && request.resource.data.assignedTo == resource.data.assignedTo && request.resource.data.assignedBy == resource.data.assignedBy) ||
+        (isWorker() && resource.data.assignedTo == '' && request.resource.data.assignedTo == request.auth.uid && request.resource.data.assignedBy == resource.data.assignedBy)
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    match /workSessions/{sessionId} {
+      // Anyone can read work sessions (for public dashboard on login page)
+      allow read: if true;
+      
+      // Workers can create their own work sessions
+      allow create: if isWorker() && hasRequiredFields(['userId', 'userName', 'date', 'startTime', 'totalDistance', 'status']) && isValidWorkSession(request.resource.data) && request.resource.data.userId == request.auth.uid;
+      
+      // Workers can update their own work sessions
+      allow update: if isWorker() && isValidWorkSession(request.resource.data) && resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId && request.resource.data.userName == resource.data.userName;
+    }
+
+    match /workZones/{zoneId} {
+      // Authenticated users can read work zones
+      allow read: if true;
+      
+      // Only supervisors can create/update/delete work zones
+      allow create: if isSupervisor() && hasRequiredFields(['name', 'points', 'createdAt']) && isValidWorkZone(request.resource.data);
+      allow update: if isSupervisor() && isValidWorkZone(request.resource.data);
+      allow delete: if isSupervisor();
+    }
+
+    match /assets/{assetId=**} {
+      allow read: if isAuthenticated();
+      allow create: if isSupervisor() && hasRequiredFields(['name', 'type', 'status', 'createdAt']) && isValidAsset(request.resource.data);
+      allow update: if isSupervisor() && isValidAsset(request.resource.data);
+      allow delete: if isSupervisor();
+    }
+
+    match /feedback/{feedbackId} {
+      allow read: if isSupervisor();
+      allow create: if isWorker() && hasRequiredFields(['userId', 'userName', 'type', 'description', 'status', 'createdAt']) && isValidFeedback(request.resource.data) && request.resource.data.userId == request.auth.uid;
+      allow update: if isSupervisor() && isValidFeedback(request.resource.data);
+      allow delete: if isAdmin();
+    }
+  }
+}

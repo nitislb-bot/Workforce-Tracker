@@ -1,0 +1,169 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "A registered user, either a worker, supervisor, or third-party workforce.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "The user's unique ID." },
+        "name": { "type": "string", "description": "The user's full name." },
+        "email": { "type": "string", "format": "email", "description": "The user's email address." },
+        "position": { "type": "string", "description": "The user's job position." },
+        "role": { "type": "string", "enum": ["worker", "supervisor", "admin", "third-party", "hse-officer", "supplier-admin"], "description": "The user's role." },
+        "status": { "type": "string", "enum": ["offline", "working", "break", "emergency"], "description": "The worker's current status." },
+        "location": {
+          "type": "object",
+          "properties": {
+            "lat": { "type": "number" },
+            "lng": { "type": "number" },
+            "heading": { "type": ["number", "null"] }
+          }
+        },
+        "steps": { "type": "number", "description": "The worker's current step count." },
+        "lastHeartbeat": { "type": "string", "format": "date-time", "description": "Timestamp of the last location update." },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "email", "role", "createdAt"]
+    },
+    "Asset": {
+      "title": "Asset",
+      "description": "Equipment or tools used in the field.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "The asset name." },
+        "type": { "type": "string", "description": "Type of asset (e.g., Vehicle, Tool, Machine)." },
+        "serialNumber": { "type": "string" },
+        "status": { "type": "string", "enum": ["available", "in-use", "maintenance", "retired"] },
+        "description": { "type": "string" },
+        "lastInspectionDate": { "type": "string", "format": "date-time" },
+        "nextInspectionDate": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "type", "status", "createdAt"]
+    },
+    "Task": {
+      "title": "Task",
+      "description": "A daily task assigned to a worker or third-party workforce.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "The task title." },
+        "description": { "type": "string", "description": "Details about the task." },
+        "assignedTo": { "type": "string", "description": "UID of the worker or third-party assigned to the task." },
+        "assignedBy": { "type": "string", "description": "UID of the supervisor who assigned the task." },
+        "date": { "type": "string", "format": "date", "description": "The date the task is scheduled for (YYYY-MM-DD)." },
+        "endDate": { "type": "string", "format": "date", "description": "The date the task should be finished." },
+        "company": { "type": "string", "description": "The company name for the task." },
+        "status": { "type": "string", "enum": ["pending", "in-progress", "completed", "verified", "rejected"], "description": "Current status of the task." },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High"] },
+        "maxDuration": { "type": "number", "description": "Time limit in minutes." },
+        "startTime": { "type": "string" },
+        "endTime": { "type": "string" },
+        "completionNote": { "type": "string" },
+        "isSoloTask": { "type": "boolean" },
+        "isOutsourced": { "type": "boolean", "description": "Whether the task is assigned to a third-party workforce." },
+        "assetIds": { "type": "array", "items": { "type": "string" }, "description": "IDs of assets assigned to this task." },
+        "steps": { "type": "array", "items": { "type": "object" } },
+        "checkedRules": { "type": "array", "items": { "type": "string" } },
+        "ruleComments": { "type": "object" },
+        "startLocation": { "type": "object" },
+        "acceptanceLocation": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "assignedTo", "assignedBy", "date", "status", "createdAt"]
+    },
+    "WorkSession": {
+      "title": "Work Session",
+      "description": "A summary of a worker's daily shift.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID of the worker." },
+        "date": { "type": "string", "format": "date", "description": "The date of the shift (YYYY-MM-DD)." },
+        "startTime": { "type": "string", "format": "date-time" },
+        "endTime": { "type": "string", "format": "date-time" },
+        "totalDistance": { "type": "number", "description": "Total distance traveled in meters." },
+        "status": { "type": "string", "enum": ["active", "completed"], "description": "Status of the session." }
+      },
+      "required": ["userId", "date", "startTime", "totalDistance", "status"]
+    },
+    "LocationHistory": {
+      "title": "Location History",
+      "description": "A historical log of a worker's location.",
+      "type": "object",
+      "properties": {
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "heading": { "type": ["number", "null"] },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["lat", "lng", "timestamp"]
+    },
+    "WorkZone": {
+      "title": "Work Zone",
+      "description": "A geofenced area defined by a supervisor.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "The name of the zone." },
+        "description": { "type": "string", "description": "Details about the zone's purpose or risks." },
+        "points": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": { "type": "number" },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "description": "A list of [lat, lng] coordinates defining the polygon."
+        },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "points", "createdAt"]
+    },
+    "Feedback": {
+      "title": "Feedback",
+      "description": "Feedback or QHSE reports submitted by workers.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "UID of the submitter." },
+        "userName": { "type": "string", "description": "Name of the submitter." },
+        "type": { "type": "string", "enum": ["safety", "equipment", "process", "other"] },
+        "description": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "reviewed", "resolved"] },
+        "taskId": { "type": "string", "description": "Linked task ID (optional)" },
+        "taskTitle": { "type": "string", "description": "Title of the linked task (optional)" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "company": { "type": "string" }
+      },
+      "required": ["userId", "userName", "type", "description", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Stores user profiles."
+    },
+    "/users/{userId}/locationHistory/{locationId}": {
+      "schema": { "$ref": "#/entities/LocationHistory" },
+      "description": "Stores historical locations for a user."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/Task" },
+      "description": "Stores assigned tasks."
+    },
+    "/workSessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/WorkSession" },
+      "description": "Stores daily work session summaries."
+    },
+    "/workZones/{zoneId}": {
+      "schema": { "$ref": "#/entities/WorkZone" },
+      "description": "Stores defined geofenced work zones."
+    },
+    "/assets/{assetId}": {
+      "schema": { "$ref": "#/entities/Asset" },
+      "description": "Stores equipment and tools."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/Feedback" },
+      "description": "Stores worker feedback and QHSE reports."
+    }
+  }
+}

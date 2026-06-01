@@ -1,0 +1,10 @@
+{
+  "name": "Workforce Tracker",
+  "description": "Third party workforce tracking and driver behavior monitoring for high-risk activities.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
