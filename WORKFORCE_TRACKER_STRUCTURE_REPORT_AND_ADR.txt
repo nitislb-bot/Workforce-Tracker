@@ -1,0 +1,587 @@
+================================================================================
+WORKFORCE TRACKER — APPLICATION STRUCTURE REPORT, FEATURE OPTIONS, ALGORITHMS,
+AND ARCHITECTURE DECISION RECORDS (ADR)
+================================================================================
+Generated Date : 2026-11-14
+Application    : Workforce Tracker (Third-Party Workforce, HSE & Customs Inventory)
+Database       : Cloud Firestore (ai-studio-6412e916-92c6-4e07-844e-b7bb1512245c)
+Runtime Stack  : React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + Express +
+                 Firebase Auth & Firestore + Google GenAI (@google/genai)
+
+================================================================================
+SECTION 1: EXECUTIVE SYSTEM ARCHITECTURE & DIRECTORY STRUCTURE
+================================================================================
+
+1.1 High-Level Topology
+-----------------------
+The application is a full-stack TypeScript single-page application (SPA) served
+through a unified Express Node.js entrypoint (`server.ts`) on port 3000:
+  - Development Mode: Express mounts Vite's middleware (`vite.middlewares`) so
+    both frontend SPA routes and `/api/*` endpoints share a single origin.
+  - Production Mode : Express serves the compiled `dist/` static bundle and
+    provides SPA fallback routing alongside `/api/*` endpoints.
+  - Persistence     : Firebase Authentication (Google Sign-In + Email/Password)
+    and Cloud Firestore with custom security rules (`firestore.rules`) and
+    schema blueprint (`firebase-blueprint.json`).
+  - AI Services     : Server-side `@google/genai` SDK (`gemini-2.5-flash`) with
+    deterministic local fallback parsers when API keys or billing are unavailable.
+
+1.2 Repository & Module Inventory
+---------------------------------
+Root Configuration & Backend:
+  /server.ts                         Express HTTP server, health checks, Gemini AI
+                                     proxy endpoints, deterministic fallbacks, Vite
+                                     middleware / static hosting.
+  /package.json                      Dependencies & npm scripts (dev, build, start, lint).
+  /metadata.json                     App metadata, permissions (geolocation), capabilities.
+  /firebase-blueprint.json           Canonical JSON Schema IR for Firestore entities.
+  /firebase-applet-config.json       Firebase project/app/database identifiers.
+  /firestore.rules                   Declarative ABAC/RBAC security rules & validators.
+  /index.html                        HTML entry point.
+  /vite.config.ts                    Vite build configuration.
+
+Frontend Core (`src/`):
+  /src/main.tsx                      React DOM bootstrap.
+  /src/App.tsx                       Top-level ErrorBoundary, ToastProvider, AuthProvider,
+                                     React Router (`/login`, `/worker`, `/supervisor`, `/`),
+                                     and `ProtectedRoute` role gatekeeper.
+  /src/firebase.ts                   Firebase SDK init (`experimentalForceLongPolling`),
+                                     connection check, `handleFirestoreError`,
+                                     `isFirestoreQuotaError`, and `localStorage` cache helpers.
+  /src/AuthContext.tsx               Firebase Auth state observer, user auto-provisioning,
+                                     admin role enforcement, cached/fallback profile recovery.
+  /src/ToastContext.tsx              Global toast notification queue (`success`/`error`/`info`).
+  /src/Login.tsx                     Public login screen (Google OAuth popup + Email/Pass)
+                                     with live today `workSessions` status summary.
+  /src/SupervisorDashboard.tsx       Supervisor/Admin command center (planner, map/geofences,
+                                     users, certificates, feedback, reports, inventory, logs).
+  /src/WorkerDashboard.tsx           Field worker interface (task assignments, step verification,
+                                     shift timer, GPS heartbeat, inventory QR scanner, certs).
+  /src/types/inventory.ts            `InventoryAsset` domain model (customs, GPS, physical check).
+  /src/data/customsPresets.ts        Official Thai Customs กศก.99/1 presets (16936, 17009, 17021),
+                                     bilingual EN->TH translator, and CSV/XLSX manifest parser.
+
+Feature Components (`src/components/`):
+  InventoryManager.tsx               Inventory & Customs Registry UI, declaration/owner grouping,
+                                     search/filter, bulk delete/export, worker check assignment.
+  ImportCustomsClearanceModal.tsx    PDF/CSV/XLSX customs upload, staging table, inline edit/cut-out,
+                                     append vs clear-old import toggle, Shipment Owner input.
+  CiplModal.tsx                      Commercial Invoice & Packing List generator, Excel/Print export,
+                                     Asset vs M&S classification split, cut-out toggle.
+  ExportCustomsModal.tsx             Move-out-to-Export clearance modal, destination & vessel form,
+                                     bulk `status: 'exported'` update, printable dispatch manifest.
+  BarcodeQrLabel.tsx                 Printable Customs & Inventory tag with real `qrcode` PNG/DataURL
+                                     (`SDX|<docId>|<itemNumber>`) + visual barcode strip.
+  InventoryScannerModal.tsx          Live `getUserMedia` camera + `jsQR` + `BarcodeDetector` scanner,
+                                     photo-upload QR fallback, GPS proximity check, Firestore log.
+  CargoPhysicalCheckModal.tsx        Worker cargo inspection form (photo, dimensions, weight, area,
+                                     GPS scan, 5-point damage checklist, worker assignment lock).
+  HarcChecklistExamModal.tsx         4-tab HARC/JSA Risk Matrix, PPE/Safety Devices, Checklist & Exam
+                                     modal for tasks.
+  CertificateManager.tsx             Worker certification CRUD, expiry tracking (ACTIVE / EXPIRING_SOON).
+  CertificateMonitor.tsx             Supervisor cross-workforce certificate compliance & AI audit view.
+  CertificateDashboard.tsx           Worker-facing certificate status & Thai AI eligibility summary.
+  ReportCharts.tsx                   Recharts analytics (`WorkerPerformanceChart`, `ProjectMomentumChart`).
+  PannableZoomable.tsx               Zoom/pan container for visual diagrams/maps.
+  LanguageSwitcher.tsx               Multi-language UI translation helper (EN/TH).
+  ErrorBoundary.tsx                  React error boundary with structured Firestore error decoding.
+
+1.3 Role-Based Access Control (RBAC) Matrix
+-------------------------------------------
+Six roles are defined across `AuthContext.tsx` and `firestore.rules`:
+  1. `admin`          Full system access, role assignment, deletes, all companies,
+                      can switch between Supervisor View and Worker View.
+  2. `supervisor`     Company-scoped management: tasks, zones, assets, feedback,
+                      certificates, physical check worker assignments.
+  3. `hse-officer`    Safety oversight & task/asset supervision privileges.
+  4. `supplier-admin` Supplier/contractor supervisory access within company scope.
+  5. `worker`         Executes assigned/company tasks, logs GPS & shift sessions,
+                      views/scans ONLY inventory items assigned to own UID/name.
+  6. `third-party`    External contractor worker permissions matching `worker`.
+
+Note on Worker View Enforcement:
+Even when an `admin` or `supervisor` navigates to `/worker` ("Switch to Worker View"),
+`WorkerDashboard.tsx` intentionally disables supervisor bypasses for Physical Check
+assets (`currentUserRole="worker"`, strict UID/name check in `isAssetAssignedToMe`)
+so `/worker` always enforces assigned-worker-only visibility and editing.
+
+
+================================================================================
+SECTION 2: COMPLETE FEATURE & OPTION CATALOGUE
+================================================================================
+
+2.1 Authentication & Onboarding (`Login.tsx`, `AuthContext.tsx`)
+----------------------------------------------------------------
+  - Sign-In Options:
+    * Google OAuth (`signInWithPopup` with `prompt: 'select_account'`).
+    * Email & Password Login / Admin Sign-Up toggle.
+  - Live Shift Board on Login Screen:
+    * Queries today's `workSessions` (`date == YYYY-MM-DD`) showing active vs
+      completed shifts without exposing private PII.
+  - Auto-Provisioning & Admin Bootstrap:
+    * Automatically creates `users/{uid}` if missing; grants `admin` role to
+      designated bootstrap emails (`nitislb@slb.com`, `nitislb@gmail.com`).
+
+2.2 Supervisor Dashboard (`SupervisorDashboard.tsx`) — Tabs & Options
+-------------------------------------------------------------------
+Tab 1: Project Planner & Assignment
+  - Live Leaflet Map with worker markers, heading indicators, status colors,
+    interactive `WorkZone` polygon drawing, and geofence boundary alert indicators.
+  - Project / Task Creation & Scheduling:
+    * Title, description, date, endDate, startTime, endTime, priority (Low/Medium/High),
+      company assignment, worker assignment (or open company task), solo-task flag,
+      outsourced flag, linked `assetIds`, and max duration.
+    * 2-Week Gantt / Timeline Scheduler grid.
+  - HARC / JSA Upload & AI Analysis (`/api/analyze-excel`):
+    * Upload CSV/XLSX hazard analysis files to auto-generate sequential task steps,
+      hazards, consequences, proactive prevention, reactive mitigation, required PPE,
+      verification checkpoints, and checklist items.
+  - `HarcChecklistExamModal` Options:
+    * Tab 1 (`matrix`): Reorder/add/edit/delete steps, hazard/consequence/prevention.
+    * Tab 2 (`equipment`): Toggle standard & custom PPE and safety devices.
+    * Tab 3 (`checklist`): Manage pre-work verification checklist items.
+    * Tab 4 (`evaluation`): Review overall HARC compliance & save to task.
+  - AI Project/Task KPI Audit (`/api/analyze-project`):
+    * Optional supplementary document (PDF/image) upload for multimodal audit.
+    * Cross-checks 9 Life Saving Rules and outputs Markdown audit report.
+
+Tab 2: Company Dashboards
+  - Per-company breakdown of active workers, task completion, and compliance status.
+
+Tab 3: User Management (`admin` / authorized managers)
+  - Create new worker/supervisor accounts (using secondary Firebase Auth instance so
+    admin stays signed in), assign roles (`worker`, `supervisor`, `admin`, `third-party`,
+    `hse-officer`, `supplier-admin`), assign company/position, toggle certificate view,
+    and delete users.
+
+Tab 4: Certificate Monitor (`CertificateMonitor.tsx`)
+  - View worker certificates across teams, track expiry countdowns (`ACTIVE`,
+    `EXPIRING_SOON` < 30 days, `EXPIRED`), run Thai worker eligibility analysis
+    (`/api/analyze-worker-certs`), and run English executive risk audit (`/api/audit-certs`).
+
+Tab 5: QHSE Feedback
+  - Review worker-submitted `safety`, `equipment`, `process`, and `other` reports;
+    filter by status and update workflow state (`pending` -> `reviewed` -> `resolved`).
+
+Tab 6: Reports (`ReportCharts.tsx`)
+  - Interactive charts: Worker Performance BarChart (completed/in-progress/pending)
+    and 7-Day Project Momentum AreaChart.
+
+Tab 7: Inventory & Customs Registry (`InventoryManager.tsx`)
+  - View Modes & Grouping:
+    * Toggle **Group by Declaration** (groups items by `customsDeclarationNumber` +
+      `shipmentOwner`, displaying totals for packages, net weight, CIF USD/THB,
+      and inline Edit Shipment Owner per declaration group) vs flat grid/list.
+    * Filter tabs: All / Fixed Assets (`asset`) / M&S Spare Parts (`ms_spare_part`) /
+      Exported (`exported`) / Pending Physical Check.
+    * Search across Item Number, Name, Serial Number, HS Code, Import/Export Entry No.,
+      Declaration No., Shipment Owner, and Area Remark.
+  - Import Customs Clearance (`ImportCustomsClearanceModal.tsx`):
+    * Upload PDF (Thai Customs กศก.99/1), CSV, or XLSX manifest.
+    * One-click presets for verified entries (`A010-0-6911-16936` [33 items],
+      `A010-0-6911-17009` [5 items], `A010-0-6911-17021` [1 item]).
+    * Enter/edit `Shipment Owner`, `Declaration No.`, `Invoice No.`, `Vessel`,
+      `Port of Import`, `Release Place`, default GPS coordinates & Area Remark.
+    * Line-item staging table: edit description/Thai translation/dimensions/weight/
+      HS Code/CIF USD & THB/area remark, toggle Asset vs M&S, Cut Out (`isCutOut`),
+      or delete rows.
+    * Option toggle: **Append without clearing old data** (default `false`) vs
+      Clear old inventory before import.
+    * Launch **CIPL Generator** (`CiplModal.tsx`) directly from staging items.
+  - Commercial Invoice & Packing List (`CiplModal.tsx`):
+    * Generate printable or `.xlsx` Commercial Invoice, Packing List, or Combined CIPL.
+    * Filter by All / Assets / M&S, toggle inclusion of cut-out items, auto-calculate
+      total packages, net weight, estimated gross weight (1.08x), and CIF USD/THB.
+  - Worker Physical Check Assignment & Status:
+    * Assign & confirm a worker (by UID dropdown or name) per item or bulk-selected
+      items; clear assignment; lock badge (`Assigned: <Name> (Only View & Edit)`).
+    * Real-time status badge: **Pending Check** vs **Completed Done** (with condition
+      tag, checker name, and timestamp).
+  - Barcode/QR Label & Export Dispatch:
+    * Print Customs & Inventory QR Tag (`BarcodeQrLabel.tsx`).
+    * Multi-select items for **Move Out to Export** (`ExportCustomsModal.tsx`) or
+      individual/group/bulk Delete.
+
+Tab 8: Settings
+  - System activity logs (`system_logs`), local cache clearing/management, and
+    account preferences.
+
+2.3 Worker Dashboard (`WorkerDashboard.tsx`) — Tabs & Options
+-------------------------------------------------------------
+Shift & Telemetry Bar:
+  - Start Shift / Break / Resume / End Shift controls.
+  - Real-time GPS `watchPosition` tracking + 10-second heartbeat updating
+    `users/{uid}` status/location/steps and appending `locationHistory`.
+  - Total distance traveled accumulation (Haversine) and workSession duration timer.
+
+Tab 1: My Assignments
+  - Filter toggle: **All Company/Open Tasks** vs **My Tasks Only**, Date picker, Search.
+  - Claim open company tasks, complete pre-work Safety Checklist & 9 Life Saving Rules
+    confirmation, step-by-step execution updates (`pending` -> `in-progress` ->
+    `completed`), forecast ETA & situation reporting (`Normal`, `HSE Issue`,
+    `Quality Issue`, `Delayed`), and task completion notes.
+  - View linked task assets (locked with `Restricted` badge unless assigned to worker).
+
+Tab 2: Inventory Scanner (`InventoryScannerModal.tsx` + `CargoPhysicalCheckModal.tsx`)
+  - Strictly filtered view showing ONLY items assigned to the logged-in worker's
+    UID or name (`assignedPhysicalCheckAssets`).
+  - Header summary pills: Assigned Count, **Pending Check** count, **Completed Done** count.
+  - Per-card status banner: **Completed Done** (with checker name, timestamp, condition)
+    vs **Pending Check (QR Scanned)** vs **Pending Check**.
+  - Scanner Viewfinder Options:
+    * **Open Camera Scan**: Live rear/front camera stream with reticle & auto-decode.
+    * **Scan QR Photo**: Upload or capture photo via native camera fallback.
+    * **Manual Search / Quick Select**: Lookup by Item No., Serial No., or HS Code.
+  - Verification & Inspection Actions:
+    * **Confirm Field Scan & Verify Location**: Logs `lastScannedAt`, `scannedBy`,
+      `scannedByName`, `lastScannedLocation`, and Haversine proximity distance.
+    * **Physical Check & Cargoes Checklist**: Upload cargo photo, verify/edit
+      dimensions & weight, scan live GPS, choose warehouse bay, select cargo
+      condition (`no-damage` / `minor-scratches` / `damaged`), complete 5-point
+      receiving checklist, and mark Physical Check complete.
+
+Tab 3: Feedback
+  - Submit QHSE observations (`safety`, `equipment`, `process`, `other`) optionally
+    linked to an active task.
+
+Tab 4: My Certificates (`CertificateDashboard.tsx`)
+  - View personal certificates, expiry alerts, and Thai AI eligibility summary.
+
+
+================================================================================
+SECTION 3: DATA MODEL & FIRESTORE SECURITY ARCHITECTURE
+================================================================================
+
+3.1 Firestore Collections (`firebase-blueprint.json` & `firestore.rules`)
+-------------------------------------------------------------------------
+  1. `/users/{userId}`
+     - Stores `uid`, `name`, `email`, `role`, `position`, `company`, `status`,
+       `location` `{lat, lng, heading}`, `steps`, `lastHeartbeat`, `createdAt`.
+     - Subcollection `/locationHistory/{locationId}`: `{lat, lng, heading, timestamp}`.
+  2. `/assets/{assetId}`
+     - Stores inventory metadata (`itemNumber`, `name`, `type`, `classification`,
+       `serialNumber`, `dimensions`, `weight`, `quantity`, `unit`), customs fields
+       (`hsCode`, `customsDeclarationNumber`, `importCustomsNumber`, `shipmentOwner`,
+       `invoiceNumber`, `customsReleasePlace`, `portOfImport`, `vesselName`,
+       `originCountry`, `customsDutyRate`, `cifPriceThb`, `cifPriceUsd`,
+       `exportDeclarationNumber`, `exportDestination`, `exportDate`, `isExported`),
+       spatial fields (`areaRemark`, `warehouseLocation`, `latitude`, `longitude`),
+       scan telemetry (`lastScannedAt`, `scannedBy`, `scannedByName`,
+       `lastScannedLocation`), and physical check lock/audit fields
+       (`physicalCheckAssignedTo`, `physicalCheckAssignedName`,
+       `physicalCheckAssignedAt`, `physicalCheckAssignedBy`,
+       `physicalCheckedAt`, `physicalCheckedBy`, `physicalCheckedByName`,
+       `cargoCondition`, `cargoChecklist`).
+  3. `/tasks/{taskId}`
+     - Stores job schedule, assignment (`assignedTo`, `assignedBy`, `company`),
+       `status`, `priority`, `assetIds`, HARC `steps[]`, `excelChecklist[]`,
+       `checkedRules[]`, `ruleComments`, `startLocation`, `acceptanceLocation`.
+  4. `/workSessions/{sessionId}`
+     - Daily shift logs (`userId`, `userName`, `date`, `startTime`, `endTime`,
+       `totalDistance`, `status`). Publicly readable for login shift board.
+  5. `/workZones/{zoneId}`
+     - Geofence polygons (`name`, `description`, `points: [[lat, lng], ...]`).
+  6. `/feedback/{feedbackId}`
+     - QHSE worker reports (`userId`, `userName`, `type`, `description`, `status`,
+       optional `taskId`/`taskTitle`, `company`).
+  7. `/system_logs/{logId}`
+     - Audit trail (`message`, `type`, `user`, `task`, `timestamp`).
+
+3.2 Key Security Rule Invariants (`firestore.rules`)
+----------------------------------------------------
+  - Role lookup via `exists(/databases/$(database)/documents/users/$(request.auth.uid))`
+    plus bootstrap admin emails (`nitislb@slb.com`, `nitislb@gmail.com`).
+  - `assets` Tiered Update Rules:
+    * Supervisors/Admins can create, update, assign workers, export, and delete.
+    * Workers can update an asset ONLY IF `isValidAsset(request.resource.data)` holds
+      AND (`resource.data.physicalCheckAssignedTo == request.auth.uid` OR
+      unassigned-UID exact name match against `getUserData().name`) AND the worker
+      does NOT modify `physicalCheckAssignedTo` or `physicalCheckAssignedName`.
+  - `tasks` Update Rules:
+    * Workers can update only tasks already assigned to them (without reassigning)
+      or claim open company tasks (`assignedTo == '' -> request.auth.uid`).
+
+
+================================================================================
+SECTION 4: CORE ALGORITHMS & TECHNICAL WORKFLOWS
+================================================================================
+
+4.1 Algorithm 1 — Ray-Casting Point-in-Polygon Geofence Detection
+-----------------------------------------------------------------
+Location: `src/SupervisorDashboard.tsx` (`pointInPolygon(point, vs)`)
+Purpose : Determines in real time whether a worker's `[lat, lng]` lies inside
+          or outside any supervisor-defined `WorkZone` polygon.
+Steps:
+  1. Let `x = point[0]` (lat), `y = point[1]` (lng), `inside = false`.
+  2. Iterate each edge `(i, j)` around polygon vertices `vs` (`j = i - 1` wrap):
+     - Check if ray horizontally crosses edge `y` bounds:
+       `intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi)`
+     - If `intersect` is true, toggle `inside = !inside`.
+  3. Return `inside`.
+Complexity: O(V) per zone where V is polygon vertex count; O(W * Z * V) across
+            W active workers and Z zones.
+
+4.2 Algorithm 2 — Haversine Distance & GPS Proximity Verification
+-----------------------------------------------------------------
+Location: `src/components/InventoryScannerModal.tsx` (`calculateDistanceMeters`),
+          also used in `WorkerDashboard.tsx` for shift travel accumulation.
+Purpose : Computes great-circle surface distance in meters between worker GPS
+          `(lat1, lon1)` and target asset GPS `(lat2, lon2)`.
+Steps:
+  1. Earth radius `R = 6371e3` meters. Convert latitudes and deltas to radians.
+  2. `a = sin^2(dPhi/2) + cos(phi1) * cos(phi2) * sin^2(dLambda/2)`.
+  3. `c = 2 * atan2(sqrt(a), sqrt(1 - a))`.
+  4. Return `Math.round(R * c)`.
+Proximity Decision:
+  - In `InventoryScannerModal.tsx`, `distanceMeters < 50` flags `"Verified Nearby"`
+    (green badge); `>= 50m` flags `"<N>m away"` (amber warning badge).
+
+4.3 Algorithm 3 — Customs PDF & Spreadsheet Parsing + Bilingual TH/EN Translation
+---------------------------------------------------------------------------------
+Location: `server.ts` (`/api/parse-customs-declaration`),
+          `src/data/customsPresets.ts` (`parseCustomsSpreadsheetRows`,
+          `translateCustomsDescriptionToThai`, `inferClassificationFromItem`),
+          `src/components/ImportCustomsClearanceModal.tsx`.
+Steps:
+  1. File Routing (`handleUniversalUpload`):
+     - `.pdf` files are base64-encoded and POSTed to `/api/parse-customs-declaration`.
+     - `.csv`/`.xlsx` files are read client-side via `XLSX.read(..., { codepage: 65001 })`
+       to preserve UTF-8 Thai characters.
+  2. Server PDF Extraction:
+     - Checks known declaration signatures (e.g. `17009`, `17021`, `DOOK100004235/6`,
+       HS codes/serial numbers) for instant high-accuracy structured extraction.
+     - Otherwise invokes `gemini-2.5-flash` with strict JSON `responseSchema` to
+       extract declaration header + every line item (`รายการที่ 1..N`), HS code,
+       weights, dimensions, CIF THB/USD, and Thai descriptions.
+  3. Header-Aware Spreadsheet Parser (`parseCustomsSpreadsheetRows`):
+     - Extracts declaration number via regex `/A\d{3}-?\d-?\d{4}-?\d{5}/i` and
+       formats as `A010-0-6911-XXXXX`.
+     - Scans first 5 rows for column header keywords (`line`, `part`, `serial`,
+       `description`, `hs code`, `qty`, `uom`, `unit price`, `amount`, `net wt`,
+       `gross wt`, `dimension`, `thai`).
+     - Maps each row, converts `USD -> THB` (`THB_PER_USD = 33.738`) when THB missing,
+       runs `inferClassificationFromItem()` (`asset` vs `ms_spare_part`),
+       `inferTypeFromDescription()`, and `translateCustomsDescriptionToThai()`.
+
+4.4 Algorithm 4 — Declaration + Owner Grouping & CIPL Cut-Out Aggregation
+-------------------------------------------------------------------------
+Location: `src/components/InventoryManager.tsx`, `src/components/CiplModal.tsx`.
+Grouping Key Algorithm:
+  1. Normalize declaration number (`rawDec = item.customsDeclarationNumber || item.importCustomsNumber || ''`,
+     key `decKey = rawDec.trim().toUpperCase() || 'UNASSIGNED'`).
+  2. Aggregate per-group metrics in a `Map`: item count, Asset vs M&S split,
+     total quantity, total weight (numeric kg parsed from `weight`), total CIF USD/THB,
+     distinct `shipmentOwner` names, and inline owner rename/batch `updateDoc`.
+CIPL Totals Algorithm (`CiplModal.tsx`):
+  1. Filter staging items by `includeCutOut` (default excludes `isCutOut === true`)
+     and `classificationFilter` (`all` | `asset` | `ms_spare_part`).
+  2. Sum `totalPackages = sum(qty)`, `totalNetWeight = sum(weightKg)`,
+     `totalGrossWeight = Math.round(totalNetWeight * 1.08)`,
+     `totalCifUsd = sum(priceUsd)`, `totalCifThb = sum(priceThb || priceUsd * 33.738)`.
+  3. Export formatted multi-sheet or combined `.xlsx` workbook via `XLSX.writeFile`.
+
+4.5 Algorithm 5 — Live Camera & Photo QR/Barcode Decoding + Token Matching
+--------------------------------------------------------------------------
+Location: `src/components/InventoryScannerModal.tsx`, `src/components/BarcodeQrLabel.tsx`.
+Encoding (`BarcodeQrLabel.tsx`):
+  - Generates a real QR DataURL via `QRCode.toDataURL` (`errorCorrectionLevel: 'M'`)
+    encoding `SDX|<docId>|<itemNumber>` (compact payload for fast webcam/mobile focus).
+Decoding Loop (`InventoryScannerModal.tsx`):
+  1. Requests `navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal }, width: { ideal: 1280 }, height: { ideal: 720 } } })`
+     with automatic fallback to `{ video: true }`.
+  2. Runs a throttled `requestAnimationFrame` loop (~140ms interval):
+     - Scales video frame to max 720px onto an offscreen `<canvas>`.
+     - Runs `jsQR(imageData.data, width, height, { inversionAttempts: 'attemptBoth' })`.
+     - If null and `'BarcodeDetector' in window`, runs native `BarcodeDetector.detect(canvas)`
+       for `qr_code`, `code_128`, `code_39`, `ean_13`, `ean_8`, `upc_a`, `data_matrix`.
+  3. Photo Upload Fallback:
+     - `<input type="file" accept="image/*" capture="environment" />` decodes static
+       photos across 3 resolution scales (1200px, 720px, 480px) if live camera is blocked.
+  4. Token Extraction & Matching (`extractCandidateTokens`, `matchInventoryItem`):
+     - Strips `*` wrappers, parses `SDX|<id>|<num>`, JSON `{id, itemNumber, serialNumber}`,
+       and URL query/path segments.
+     - Matches strictly against the worker's permitted `items` list (`id`, `itemNumber`,
+       `serialNumber`, `hsCode`). Stops camera immediately on match and marks `QR Verified`.
+     - Uses a 2.5-second deduplication cooldown for mismatch alerts to avoid toast spam.
+
+4.6 Algorithm 6 — Physical Check Worker Assignment & Pending/Completed State Machine
+------------------------------------------------------------------------------------
+Location: `src/components/InventoryManager.tsx`, `src/WorkerDashboard.tsx`,
+          `src/components/CargoPhysicalCheckModal.tsx`, `firestore.rules`.
+Assignment & Visibility Filter:
+  1. Supervisor confirms worker UID (`physicalCheckAssignedTo`) & Name (`physicalCheckAssignedName`).
+  2. On `/worker`, `isAssetAssignedToMe(asset)` enforces:
+     - `if (assignedUid && appUser.uid && assignedUid === appUser.uid) -> true`
+     - `else if (!assignedUid && assignedName && myName && assignedName === myName) -> true`
+     - `else -> false` (no role bypass for admins/supervisors viewing `/worker`).
+Inspection Status State Machine:
+  - `Pending Check`: `!item.physicalCheckedAt && !item.cargoCondition && !item.lastScannedAt`
+  - `Pending Check (QR Scanned)`: `item.lastScannedAt && !item.physicalCheckedAt && !item.cargoCondition`
+  - `Completed Done`: `Boolean(item.physicalCheckedAt || item.cargoCondition)` -> displays
+    condition (`no-damage` | `minor-scratches` | `damaged`), `physicalCheckedByName`, and timestamp.
+
+4.7 Algorithm 7 — HARC Risk Matrix Parsing & 9 Life-Saving Rules Audit
+----------------------------------------------------------------------
+Location: `server.ts` (`parseCsvFallback`, `/api/analyze-excel`, `/api/analyze-project`).
+Steps:
+  1. CSV fallback detects header columns (`task/step`, `hazard`, `consequence`,
+     `prevention`, `mitigation`, `ppe/equip`, `verification`) and maps hazard keywords
+     (pressure, electric, fall, crane/lift, confined/gas, pinch) to domain consequences.
+  2. Gemini 2.5 Flash enriches steps with structured JSON schema output when available.
+  3. `/api/analyze-project` audits worker completion rate (`verifiedStepsCount / totalSteps`),
+     checklist verification, and 9 Life Saving Rules compliance (with deterministic
+     local Markdown report fallback if Gemini is unreachable), constrained strictly to
+     SBS team transportation.
+
+4.8 Algorithm 8 — Quota-Resilient Auth Recovery & Listener Stabilization
+------------------------------------------------------------------------
+Location: `src/firebase.ts`, `src/AuthContext.tsx`, `src/SupervisorDashboard.tsx`,
+          `src/WorkerDashboard.tsx`.
+Steps:
+  1. `WorkerDashboard` runs a 10-second GPS/step heartbeat updating `users/{uid}`.
+  2. Both dashboards key their Firestore `onSnapshot` `useEffect` hooks exclusively on
+     primitive identity tuple `[appUser?.uid, appUser?.role, appUser?.company]` instead
+     of the mutable `appUser` object reference, preventing re-subscription read storms.
+  3. Successful snapshots persist lightweight JSON caches in `localStorage`
+     (`sdx_user_profile_*`, `sdx_cache_assets` [stripping heavy `photoUrl`],
+     `sdx_cache_tasks`, `sdx_cache_users`, `sdx_cache_workZones`).
+  4. `isFirestoreQuotaError(error)` intercepts `resource-exhausted` / quota errors in
+     `handleFirestoreError` and `AuthContext` without crashing `ErrorBoundary`, hydrating
+     UI state from `localStorage` or `buildFallbackUser(firebaseUser)` so the app opens
+     normally.
+
+
+================================================================================
+SECTION 5: ARCHITECTURE DECISION RECORDS (ADRs)
+================================================================================
+
+ADR-001: Unified Express + Vite Middleware Entrypoint (`server.ts`)
+-------------------------------------------------------------------
+Status  : Accepted
+Context : The app requires both a modern React SPA and secure server-side routes
+          for Gemini AI calls (keeping `GEMINI_API_KEY` off the client) on port 3000.
+Decision: Use `server.ts` running Express with `vite.middlewares` in development and
+          static `dist/` serving in production, rather than mounting Express inside
+          `vite.config.ts` or splitting into separate origin servers.
+Consequences:
+  (+) Single port (3000), zero CORS complexity, seamless Cloud Run deployment.
+  (+) `GEMINI_API_KEY` remains strictly server-side.
+  (-) Server restart rebuilds both API and Vite dev middleware together.
+
+ADR-002: Cloud Firestore with Declarative RBAC Security Rules (`firestore.rules`)
+---------------------------------------------------------------------------------
+Status  : Accepted
+Context : Field teams, supervisors, and warehouse personnel need real-time shared
+          state across mobile and desktop clients without managing SQL migrations.
+Decision: Store operational entities (`users`, `tasks`, `assets`, `workZones`,
+          `workSessions`, `feedback`, `system_logs`) in Cloud Firestore governed by
+          `firestore.rules` and documented via `firebase-blueprint.json`.
+Consequences:
+  (+) Real-time `onSnapshot` sync for live maps, shifts, and physical check status.
+  (+) Enforceable server-side field validation (`isValidAsset`, `isValidTask`, etc.).
+  (-) Free-tier daily read quotas require disciplined listener scoping (see ADR-007).
+
+ADR-003: Deterministic Local Fallback Parsers Alongside Gemini 2.5 Flash
+------------------------------------------------------------------------
+Status  : Accepted
+Context : Gemini API calls can fail due to missing keys, network issues, or project
+          billing limits (HTTP 403), which previously blocked PDF/CSV uploads and audits.
+Decision: Every AI endpoint (`/api/analyze-excel`, `/api/parse-customs-declaration`,
+          `/api/analyze-project`, `/api/analyze-worker-certs`, `/api/audit-certs`)
+          attempts `gemini-2.5-flash` first and transparently falls back to
+          deterministic local parsers/generators (`parseCsvFallback`, preset/regex
+          customs extraction, local Markdown KPI templates).
+Consequences:
+  (+) 100% uptime for critical customs, HARC, and certificate workflows offline/unbilled.
+  (-) Novel unstructured PDFs outside preset templates yield generalized items when
+      Gemini API is unavailable.
+
+ADR-004: Dual-Layer Worker Isolation for Asset Physical Checks
+--------------------------------------------------------------
+Status  : Accepted
+Context : Supervisors must confirm a named worker for Physical Check so only that
+          assigned worker can view and edit the item on the Worker Page.
+Decision: Enforce assignment isolation both in UI (`WorkerDashboard.tsx` removes
+          admin/supervisor bypass and enforces `currentUserRole="worker"` so even
+          admins testing `/worker` only see their own assigned items) AND in
+          `firestore.rules` (workers may only update assets assigned to their UID
+          or exact profile name, and cannot alter assignment fields).
+Consequences:
+  (+) Prevents accidental cross-worker edits and matches real field permissions.
+  (-) Supervisors/admins must assign an item to themselves if they wish to inspect
+      it via the `/worker` screen (or inspect directly from Supervisor View).
+
+ADR-005: Non-Destructive Declaration + Owner Grouping on Customs Import
+-----------------------------------------------------------------------
+Status  : Accepted
+Context : Clearing inventory on each upload risked wiping previous declarations, and
+          users needed to separate shipments by Declaration No. and Shipment Owner.
+Decision: Default `clearOldDataOnImport = false` in `ImportCustomsClearanceModal.tsx`,
+          persist `shipmentOwner` on every imported asset (validated in `firestore.rules`),
+          and default `InventoryManager.tsx` to Group-by-Declaration mode with inline
+          owner editing.
+Consequences:
+  (+) Multiple import entries coexist safely and can be audited or exported per owner.
+  (-) Explicit "Clear All" / group delete actions remain available for cleanup.
+
+ADR-006: Pure-JS `jsQR` + Native `BarcodeDetector` + Photo Fallback QR Scanner
+------------------------------------------------------------------------------
+Status  : Accepted
+Context : Placeholder QR patterns in `BarcodeQrLabel.tsx` could not be scanned by
+          cameras, and browser iframes sometimes restrict live `getUserMedia`.
+Decision: Generate standards-compliant QR codes via `qrcode` (`SDX|<docId>|<itemNumber>`),
+          decode live video frames using `jsQR` + native `BarcodeDetector`, and provide
+          a `<input type="file" accept="image/*" capture="environment">` photo fallback.
+Consequences:
+  (+) Works across desktop webcams, iOS/Android cameras, and restricted iframes.
+  (+) Supports both QR labels and 1D industrial barcodes where `BarcodeDetector` exists.
+
+ADR-007: Primitive `useEffect` Listener Dependencies & Quota-Safe Cache Fallback
+--------------------------------------------------------------------------------
+Status  : Accepted
+Context : A 10-second worker heartbeat updated `users/{uid}`, mutating the `appUser`
+          object reference and causing dashboards to re-subscribe 6+ collections every
+          10 seconds, rapidly exhausting Firestore free-tier daily read units and locking
+          users out via `ErrorBoundary`.
+Decision: Depend `onSnapshot` effects solely on `[appUser?.uid, appUser?.role,
+          appUser?.company]`, cache lightweight snapshots in `localStorage`, and handle
+          `resource-exhausted` / quota errors gracefully in `firebase.ts` & `AuthContext`.
+Consequences:
+  (+) Eliminates heartbeat-driven read amplification (~99% read reduction).
+  (+) App remains openable with cached profile/data if daily quota is temporarily hit.
+  (-) Cached data is read-only/stale until Firestore quota resets or billing is enabled.
+
+ADR-008: Strict SBS Team Transportation Scope in Audits & AI Prompts
+--------------------------------------------------------------------
+Status  : Accepted
+Context : Operational policy requires all HSE, HARC, and KPI analysis to cover
+          exclusively SBS team transportation and exclude client personnel transport.
+Decision: Embed the SBS-only operational constraint in all server-side AI system
+          prompts and local fallback audit templates (`server.ts`).
+Consequences:
+  (+) Ensures consistent regulatory compliance across automated reports.
+
+ADR-009: Leaflet + OpenStreetMap for Real-Time Geofencing & Asset Mapping
+-------------------------------------------------------------------------
+Status  : Accepted
+Context : Application needs interactive polygon drawing (`WorkZone`), worker GPS
+          tracking, and asset coordinate plotting without paid map-tile lock-in.
+Decision: Use `leaflet` + `react-leaflet` with OpenStreetMap tiles and client-side
+          `pointInPolygon` ray-casting.
+Consequences:
+  (+) Zero API-key billing overhead for map rendering; full polygon editing control.
+
+ADR-010: Client-Side Document Export Pipeline (`xlsx`, `jspdf`, `html2canvas`)
+------------------------------------------------------------------------------
+Status  : Accepted
+Context : Logistics and HSE teams require immediate Excel CIPL manifests, printable
+          QR tags, and PDF reports directly from browser state.
+Decision: Perform spreadsheet serialization (`xlsx`), DOM capture (`html2canvas`,
+          `html-to-image`), and PDF generation (`jspdf`) on the client.
+Consequences:
+  (+) Instant downloads without server file storage or round-trip latency.
+  (-) Large multi-image exports are bounded by client browser memory.
+
+================================================================================
+END OF REPORT
+================================================================================

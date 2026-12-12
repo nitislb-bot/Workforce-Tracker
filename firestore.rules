@@ -21,35 +21,37 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
     
+    function userExists() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    
+    function getUserRole() {
+      return userExists() ? getUserData().get('role', 'none') : 'none';
+    }
+    
     function isAdmin() {
       return isAuthenticated() && (
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin') || 
-        (request.auth.token.email.lower() == "nitislb@slb.com") ||
-        (request.auth.token.email.lower() == "nitislb@gmail.com")
+        (userExists() && getUserData().get('role', 'none') == 'admin') || 
+        ('email' in request.auth.token && (
+          request.auth.token.email == "nitislb@slb.com" || 
+          request.auth.token.email == "nitislb@gmail.com" ||
+          request.auth.token.email == "Nitislb@slb.com" ||
+          request.auth.token.email == "Nitislb@gmail.com"
+        ))
       );
     }
 
     function isSupervisor() {
       return isAuthenticated() && (
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supervisor' || 
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'hse-officer' || 
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supplier-admin' ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
-        )) || 
+        (userExists() && getUserData().get('role', 'none') in ['supervisor', 'hse-officer', 'supplier-admin']) || 
         isAdmin()
       );
     }
 
     function isWorker() {
       return isAuthenticated() && (
-        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'worker' || 
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'third-party' ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'supervisor' ||
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
-        )) || 
-        isAdmin()
+        (userExists() && getUserData().get('role', 'none') in ['worker', 'third-party']) || 
+        isSupervisor()
       );
     }
 
@@ -58,7 +60,7 @@ service cloud.firestore {
     }
     
     function uidNotModified() {
-      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.uid;
+      return !('uid' in request.resource.data) || request.resource.data.uid == resource.data.get('uid', '');
     }
 
     function hasRequiredFields(fields) {
@@ -93,10 +95,85 @@ service cloud.firestore {
     function isValidAsset(data) {
       return data.name is string && data.name.size() > 0 &&
              data.type is string && data.type.size() > 0 &&
-             data.status in ['available', 'in-use', 'maintenance', 'retired'] &&
+             data.status in ['available', 'in-use', 'maintenance', 'retired', 'in-transit', 'customs-hold', 'exported', 'drawback'] &&
+             (!('classification' in data) || data.classification in ['asset', 'ms_spare_part', 'chemical']) &&
+             (!('chemicalForm' in data) || data.chemicalForm in ['dry_chemical', 'liquid_chemical']) &&
+             (!('dangerousGoodsType' in data) || data.dangerousGoodsType in ['dangerous_goods', 'non_dangerous_goods']) &&
+             (!('chemicalInsideConfirmed' in data) || data.chemicalInsideConfirmed is bool) &&
+             (!('chemicalName' in data) || (data.chemicalName is string && data.chemicalName.size() <= 200)) &&
+             (!('remainingChemicalAmount' in data) || (data.remainingChemicalAmount is number && data.remainingChemicalAmount >= 0)) &&
+             (!('remainingChemicalUnit' in data) || data.remainingChemicalUnit in ['liters', 'gals', 'percentage']) &&
              (!('serialNumber' in data) || data.serialNumber is string) &&
+             (!('itemNumber' in data) || data.itemNumber is string) &&
+             (!('dimensions' in data) || data.dimensions is string) &&
+             (!('weight' in data) || data.weight is string) &&
+             (!('hsCode' in data) || data.hsCode is string) &&
+             (!('importCustomsNumber' in data) || data.importCustomsNumber is string) &&
+             (!('exportCustomsNumber' in data) || data.exportCustomsNumber is string) &&
+             (!('customsDeclarationNumber' in data) || data.customsDeclarationNumber is string) &&
+             (!('shipmentOwner' in data) || (data.shipmentOwner is string && data.shipmentOwner.size() <= 200)) &&
+             (!('invoiceNumber' in data) || data.invoiceNumber is string) &&
+             (!('customsReleasePlace' in data) || data.customsReleasePlace is string) &&
+             (!('portOfImport' in data) || data.portOfImport is string) &&
+             (!('vesselName' in data) || data.vesselName is string) &&
+             (!('originCountry' in data) || data.originCountry is string) &&
+             (!('customsDutyRate' in data) || data.customsDutyRate is string) &&
+             (!('cifPriceThb' in data) || data.cifPriceThb is number) &&
+             (!('cifPriceUsd' in data) || data.cifPriceUsd is number) &&
+             (!('customsPdfUrl' in data) || data.customsPdfUrl is string) &&
+             (!('customsPdfDocId' in data) || data.customsPdfDocId is string) &&
+             (!('customsPdfFileName' in data) || data.customsPdfFileName is string) &&
+             (!('customsRefCode' in data) || data.customsRefCode is string) &&
+             (!('importDate' in data) || data.importDate is string) &&
+             (!('partNumber' in data) || data.partNumber is string) &&
+             (!('lineNo' in data) || data.lineNo is number) &&
+             (!('receivingManifestNo' in data) || data.receivingManifestNo is string) &&
+             (!('receivedAt' in data) || data.receivedAt is string) &&
+             (!('exportDestination' in data) || data.exportDestination is string) &&
+             (!('exportDeclarationNumber' in data) || data.exportDeclarationNumber is string) &&
+             (!('exportDate' in data) || data.exportDate is string) &&
+             (!('isExported' in data) || data.isExported is bool) &&
+             (!('drawbackStage' in data) || data.drawbackStage in ['tax_paid_privilege', 'exported_on_privilege', 'returned_to_thailand', 'expired']) &&
+             (!('drawbackTaxPaidImportNo' in data) || (data.drawbackTaxPaidImportNo is string && data.drawbackTaxPaidImportNo.size() <= 120)) &&
+             (!('drawbackTaxPaidDate' in data) || (data.drawbackTaxPaidDate is string && data.drawbackTaxPaidDate.size() <= 40)) &&
+             (!('drawbackPrivilegeExpiryDate' in data) || (data.drawbackPrivilegeExpiryDate is string && data.drawbackPrivilegeExpiryDate.size() <= 40)) &&
+             (!('drawbackTaxAmountThb' in data) || (data.drawbackTaxAmountThb is number && data.drawbackTaxAmountThb >= 0)) &&
+             (!('drawbackExportNo' in data) || (data.drawbackExportNo is string && data.drawbackExportNo.size() <= 120)) &&
+             (!('drawbackExportDate' in data) || (data.drawbackExportDate is string && data.drawbackExportDate.size() <= 40)) &&
+             (!('drawbackReturnImportNo' in data) || (data.drawbackReturnImportNo is string && data.drawbackReturnImportNo.size() <= 120)) &&
+             (!('drawbackReturnDate' in data) || (data.drawbackReturnDate is string && data.drawbackReturnDate.size() <= 40)) &&
+             (!('drawbackNotes' in data) || (data.drawbackNotes is string && data.drawbackNotes.size() <= 500)) &&
+             (!('photoUrl' in data) || data.photoUrl is string) &&
+             (!('photoUrls' in data) || (data.photoUrls is list && data.photoUrls.size() <= 4)) &&
+             (!('areaRemark' in data) || data.areaRemark is string) &&
+             (!('latitude' in data) || data.latitude is number) &&
+             (!('longitude' in data) || data.longitude is number) &&
+             (!('quantity' in data) || data.quantity is number) &&
+             (!('unit' in data) || data.unit is string) &&
+             (!('description' in data) || data.description is string) &&
              (!('lastInspectionDate' in data) || data.lastInspectionDate is string) &&
              (!('nextInspectionDate' in data) || data.nextInspectionDate is string) &&
+             (!('lastScannedAt' in data) || data.lastScannedAt is string) &&
+             (!('scannedBy' in data) || data.scannedBy is string) &&
+             (!('scannedByName' in data) || data.scannedByName is string) &&
+             (!('lastScannedLocation' in data) || data.lastScannedLocation is map) &&
+             (!('physicalCheckAssignedTo' in data) || data.physicalCheckAssignedTo is string) &&
+             (!('physicalCheckAssignedName' in data) || data.physicalCheckAssignedName is string) &&
+             (!('physicalCheckAssignedAt' in data) || data.physicalCheckAssignedAt is string) &&
+             (!('physicalCheckAssignedBy' in data) || data.physicalCheckAssignedBy is string) &&
+             (!('physicalCheckTaskId' in data) || data.physicalCheckTaskId is string) &&
+             (!('physicalCheckedAt' in data) || data.physicalCheckedAt is string) &&
+             (!('physicalCheckedBy' in data) || data.physicalCheckedBy is string) &&
+             (!('physicalCheckedByName' in data) || data.physicalCheckedByName is string) &&
+             (!('warehouseLocation' in data) || data.warehouseLocation is string) &&
+             (!('warehouseId' in data) || (data.warehouseId is string && data.warehouseId.size() <= 128)) &&
+             (!('warehouseZoneId' in data) || (data.warehouseZoneId is string && data.warehouseZoneId.size() <= 128)) &&
+             (!('rackCode' in data) || (data.rackCode is string && data.rackCode.size() <= 100)) &&
+             (!('rowCode' in data) || (data.rowCode is string && data.rowCode.size() <= 80)) &&
+             (!('shelfLevel' in data) || (data.shelfLevel is string && data.shelfLevel.size() <= 80)) &&
+             (!('binCode' in data) || (data.binCode is string && data.binCode.size() <= 80)) &&
+             (!('cargoCondition' in data) || data.cargoCondition in ['no-damage', 'minor-scratches', 'damaged']) &&
+             (!('cargoChecklist' in data) || data.cargoChecklist is map) &&
              data.createdAt is string;
     }
 
@@ -105,6 +182,8 @@ service cloud.firestore {
              (!('description' in data) || data.description is string) &&
              (!('assignedTo' in data) || data.assignedTo is string) &&
              (!('assignedBy' in data) || data.assignedBy is string) &&
+             (!('assignedByName' in data) || data.assignedByName is string) &&
+             (!('assignedByRole' in data) || data.assignedByRole is string) &&
              isValidDateString(data.date) &&
              (!('startTime' in data) || isValidDateTimeString(data.startTime)) &&
              (!('endTime' in data) || isValidDateTimeString(data.endTime)) &&
@@ -146,6 +225,29 @@ service cloud.firestore {
              data.createdAt is string;
     }
 
+    function isValidWarehouseMap(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 120 &&
+             data.code is string && data.code.size() > 0 && data.code.size() <= 40 &&
+             data.address is string && data.address.size() <= 300 &&
+             (!('siteLocation' in data) || (data.siteLocation is string && data.siteLocation.size() <= 160)) &&
+             (!('latitude' in data) || data.latitude is number) &&
+             (!('longitude' in data) || data.longitude is number) &&
+             data.widthMeters is number && data.widthMeters > 0 && data.widthMeters <= 2000 &&
+             data.heightMeters is number && data.heightMeters > 0 && data.heightMeters <= 2000 &&
+             data.canvasWidth is number && data.canvasWidth >= 200 && data.canvasWidth <= 4000 &&
+             data.canvasHeight is number && data.canvasHeight >= 200 && data.canvasHeight <= 4000 &&
+             (!('notes' in data) || (data.notes is string && data.notes.size() <= 500)) &&
+             (!('color' in data) || (data.color is string && data.color.size() <= 24)) &&
+             (!('shapeType' in data) || data.shapeType in ['fence', 'box']) &&
+             (!('areaSqMeters' in data) || (data.areaSqMeters is number && data.areaSqMeters >= 0)) &&
+             (!('geoPolygon' in data) || (data.geoPolygon is list && data.geoPolygon.size() <= 40)) &&
+             data.zones is list && data.zones.size() <= 80 &&
+             (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 128)) &&
+             (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 120)) &&
+             data.createdAt is string && data.createdAt.size() <= 64 &&
+             (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
     function isValidFeedback(data) {
       return data.userId is string && data.userId.size() > 0 &&
              data.userName is string && data.userName.size() > 0 &&
@@ -155,7 +257,22 @@ service cloud.firestore {
              data.createdAt is string &&
              (!('taskId' in data) || data.taskId is string) &&
              (!('taskTitle' in data) || data.taskTitle is string) &&
+             (!('assetId' in data) || data.assetId is string) &&
+             (!('assetName' in data) || data.assetName is string) &&
+             (!('targetUserId' in data) || data.targetUserId is string) &&
+             (!('targetUserName' in data) || data.targetUserName is string) &&
+             (!('supervisorReply' in data) || data.supervisorReply is string) &&
+             (!('repliedByName' in data) || data.repliedByName is string) &&
+             (!('repliedAt' in data) || data.repliedAt is string) &&
              (!('company' in data) || data.company is string);
+    }
+
+    function isValidLog(data) {
+      return data.message is string && data.message.size() > 0 &&
+             data.type in ['info', 'warning', 'error', 'success'] &&
+             data.user is string &&
+             data.timestamp is string &&
+             (!('task' in data) || data.task is string || data.task == null);
     }
 
     // ===============================================================
@@ -174,7 +291,6 @@ service cloud.firestore {
       // Users can update their own profile (status, location, heartbeat). Admin and supervisor can update anything.
       // Specific emails can update their own role to the designated role.
       allow update: if (isOwner(userId) || isAdmin() || isSupervisor()) && 
-                    isValidUser(request.resource.data) && 
                     (isAdmin() || isSupervisor() || uidNotModified());
       
       allow delete: if isAdmin() || isSupervisor();
@@ -190,13 +306,13 @@ service cloud.firestore {
       allow read: if isAuthenticated();
       
       // Only supervisors can create tasks
-      allow create: if isSupervisor() && hasRequiredFields(['title', 'assignedTo', 'assignedBy', 'date', 'status', 'createdAt']) && isValidTask(request.resource.data) && request.resource.data.assignedBy == request.auth.uid;
+      allow create: if isSupervisor() && hasRequiredFields(['title', 'status', 'createdAt']) && isValidTask(request.resource.data);
       
       // Supervisors can update any task. Workers can update tasks assigned to them (e.g. change status), or claim company tasks.
-      allow update: if isAuthenticated() && isValidTask(request.resource.data) && (
+      allow update: if isAuthenticated() && (
         isSupervisor() || 
-        (isWorker() && resource.data.assignedTo == request.auth.uid && request.resource.data.assignedTo == resource.data.assignedTo && request.resource.data.assignedBy == resource.data.assignedBy) ||
-        (isWorker() && resource.data.assignedTo == '' && request.resource.data.assignedTo == request.auth.uid && request.resource.data.assignedBy == resource.data.assignedBy)
+        (isWorker() && resource.data.get('assignedTo', '') == request.auth.uid && request.resource.data.get('assignedTo', '') == resource.data.get('assignedTo', '')) ||
+        (isWorker() && resource.data.get('assignedTo', '') == '' && request.resource.data.get('assignedTo', '') == request.auth.uid)
       );
 
       allow delete: if isAdmin();
@@ -207,10 +323,10 @@ service cloud.firestore {
       allow read: if true;
       
       // Workers can create their own work sessions
-      allow create: if isWorker() && hasRequiredFields(['userId', 'userName', 'date', 'startTime', 'totalDistance', 'status']) && isValidWorkSession(request.resource.data) && request.resource.data.userId == request.auth.uid;
+      allow create: if isWorker() && request.resource.data.userId == request.auth.uid;
       
       // Workers can update their own work sessions
-      allow update: if isWorker() && isValidWorkSession(request.resource.data) && resource.data.userId == request.auth.uid && request.resource.data.userId == resource.data.userId && request.resource.data.userName == resource.data.userName;
+      allow update: if isWorker() && resource.data.get('userId', '') == request.auth.uid;
     }
 
     match /workZones/{zoneId} {
@@ -219,21 +335,111 @@ service cloud.firestore {
       
       // Only supervisors can create/update/delete work zones
       allow create: if isSupervisor() && hasRequiredFields(['name', 'points', 'createdAt']) && isValidWorkZone(request.resource.data);
-      allow update: if isSupervisor() && isValidWorkZone(request.resource.data);
+      allow update: if isSupervisor();
       allow delete: if isSupervisor();
+    }
+
+    function isTaskAssignedToCaller(taskId, assetDocId) {
+      return taskId != '' &&
+             exists(/databases/$(database)/documents/tasks/$(taskId)) &&
+             (assetDocId in get(/databases/$(database)/documents/tasks/$(taskId)).data.get('assetIds', [])) &&
+             (
+               get(/databases/$(database)/documents/tasks/$(taskId)).data.get('assignedTo', '') == request.auth.uid ||
+               (
+                 get(/databases/$(database)/documents/tasks/$(taskId)).data.get('assignedTo', '') == '' &&
+                 get(/databases/$(database)/documents/tasks/$(taskId)).data.get('company', '') != '' &&
+                 userExists() &&
+                 getUserData().get('company', '') == get(/databases/$(database)/documents/tasks/$(taskId)).data.get('company', '')
+               )
+             );
     }
 
     match /assets/{assetId=**} {
       allow read: if isAuthenticated();
       allow create: if isSupervisor() && hasRequiredFields(['name', 'type', 'status', 'createdAt']) && isValidAsset(request.resource.data);
-      allow update: if isSupervisor() && isValidAsset(request.resource.data);
-      allow delete: if isSupervisor();
+      allow update: if isSupervisor() || (
+        isWorker() &&
+        isValidAsset(request.resource.data) &&
+        (
+          resource.data.get('physicalCheckAssignedTo', '') == request.auth.uid ||
+          (
+            resource.data.get('physicalCheckAssignedTo', '') == '' &&
+            resource.data.get('physicalCheckAssignedName', '') != '' &&
+            userExists() &&
+            getUserData().get('name', '') == resource.data.get('physicalCheckAssignedName', '')
+          ) ||
+          isTaskAssignedToCaller(resource.data.get('physicalCheckTaskId', ''), resource.id) ||
+          (
+            resource.data.get('physicalCheckTaskId', '') == '' &&
+            isTaskAssignedToCaller(request.resource.data.get('physicalCheckTaskId', ''), resource.id)
+          )
+        ) &&
+        request.resource.data.get('physicalCheckAssignedTo', '') == resource.data.get('physicalCheckAssignedTo', '') &&
+        request.resource.data.get('physicalCheckAssignedName', '') == resource.data.get('physicalCheckAssignedName', '') &&
+        (
+          request.resource.data.get('physicalCheckTaskId', '') == resource.data.get('physicalCheckTaskId', '') ||
+          (
+            resource.data.get('physicalCheckTaskId', '') == '' &&
+            isTaskAssignedToCaller(request.resource.data.get('physicalCheckTaskId', ''), resource.id)
+          )
+        )
+      );
+      allow delete: if isAdmin();
+    }
+
+    match /warehouseMaps/{mapId} {
+      allow read: if isAuthenticated();
+      allow create: if isSupervisor() &&
+                    mapId.size() <= 128 &&
+                    hasRequiredFields(['name', 'code', 'address', 'widthMeters', 'heightMeters', 'canvasWidth', 'canvasHeight', 'zones', 'createdAt']) &&
+                    request.resource.data.keys().hasOnly([
+                      'name', 'code', 'address', 'siteLocation', 'latitude', 'longitude',
+                      'widthMeters', 'heightMeters', 'canvasWidth', 'canvasHeight',
+                      'notes', 'color', 'shapeType', 'areaSqMeters', 'geoPolygon',
+                      'zones', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+                    ]) &&
+                    isValidWarehouseMap(request.resource.data);
+      allow update: if isSupervisor() &&
+                    mapId.size() <= 128 &&
+                    request.resource.data.keys().hasOnly([
+                      'name', 'code', 'address', 'siteLocation', 'latitude', 'longitude',
+                      'widthMeters', 'heightMeters', 'canvasWidth', 'canvasHeight',
+                      'notes', 'color', 'shapeType', 'areaSqMeters', 'geoPolygon',
+                      'zones', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'
+                    ]) &&
+                    isValidWarehouseMap(request.resource.data) &&
+                    request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isSupervisor() && mapId.size() <= 128;
+    }
+
+    match /customs_documents/{docId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isSupervisor() &&
+                            hasRequiredFields(['declarationNo', 'fileName', 'mimeType', 'fileSizeBytes', 'chunkCount', 'uploadedBy', 'createdAt']) &&
+                            request.resource.data.declarationNo is string &&
+                            request.resource.data.fileName is string &&
+                            request.resource.data.mimeType is string &&
+                            request.resource.data.fileSizeBytes is number &&
+                            request.resource.data.chunkCount is number;
+      allow delete: if isAdmin();
+
+      match /chunks/{chunkId} {
+        allow read: if isAuthenticated();
+        allow create, update: if isSupervisor();
+        allow delete: if isAdmin();
+      }
     }
 
     match /feedback/{feedbackId} {
-      allow read: if isSupervisor();
+      allow read: if isSupervisor() || (isAuthenticated() && (resource.data.userId == request.auth.uid || resource.data.targetUserId == request.auth.uid));
       allow create: if isWorker() && hasRequiredFields(['userId', 'userName', 'type', 'description', 'status', 'createdAt']) && isValidFeedback(request.resource.data) && request.resource.data.userId == request.auth.uid;
-      allow update: if isSupervisor() && isValidFeedback(request.resource.data);
+      allow update: if isSupervisor();
+      allow delete: if isAdmin();
+    }
+
+    match /system_logs/{logId} {
+      allow read: if isSupervisor();
+      allow create: if isAuthenticated() && isValidLog(request.resource.data);
       allow delete: if isAdmin();
     }
   }

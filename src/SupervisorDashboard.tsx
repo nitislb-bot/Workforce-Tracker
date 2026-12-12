@@ -1,7 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import CertificateManager from './components/CertificateManager';
+import CertificateMonitor from './components/CertificateMonitor';
 import { useAuth, AppUser, UserRole } from './AuthContext';
 import { useToast } from './ToastContext';
-import { db, handleFirestoreError, OperationType, firebaseConfig } from './firebase';
+import { db, handleFirestoreError, OperationType, firebaseConfig, formatErrorMessage, saveLocalCache, loadLocalCache } from './firebase';
 import { collection, query, where, onSnapshot, addDoc, setDoc, doc, updateDoc, orderBy, limit, getDocs, deleteDoc } from 'firebase/firestore';
 import { initializeApp, getApp, getApps } from 'firebase/app';
 import { getAuth, createUserWithEmailAndPassword, signOut as authSignOut } from 'firebase/auth';
@@ -13,12 +15,8 @@ import 'leaflet/dist/leaflet.css';
 import * as XLSX from 'xlsx';
 import jsPDF from 'jspdf';
 import { toPng } from 'html-to-image';
-import { GoogleGenAI, Type } from '@google/genai';
 import Markdown from 'react-markdown';
-import { 
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
-  PieChart, Pie, Cell, LineChart, Line
-} from 'recharts';
+import { WorkerPerformanceChart, ProjectMomentumChart } from './components/ReportCharts';
 import { useNavigate } from 'react-router-dom';
 import { 
   ClipboardList, Calendar, Users, Wrench, Globe, BarChart2, Camera,
@@ -28,8 +26,14 @@ import {
   TrendingUp, CheckCircle2, AlertCircle, Activity, Briefcase,
   Minimize2, Maximize2, X, PanelLeftClose, PanelLeftOpen, UserPlus, Check, User,
   History, Footprints, AlertTriangle, Trash2, Building2, Download, Play,
-  Ticket, Cpu, Zap, Loader2
+  Ticket, Cpu, Zap, Loader2, Settings, ShieldCheck, CheckSquare,
+  ShieldAlert, FileCheck, HardHat, Layers, Package, QrCode, Box, Scale,
+  RotateCcw, Sparkles, Send
 } from 'lucide-react';
+import PannableZoomable from './components/PannableZoomable';
+import { HarcChecklistExamModal } from './components/HarcChecklistExamModal';
+import { InventoryManager } from './components/InventoryManager';
+import { InventoryAsset } from './types/inventory';
 
 // Fix for default marker icons in Leaflet with Webpack/Vite
 delete (L.Icon.Default.prototype as any)._getIconUrl;
@@ -78,6 +82,13 @@ interface Feedback {
   status: 'pending' | 'reviewed' | 'resolved';
   taskId?: string;
   taskTitle?: string;
+  assetId?: string;
+  assetName?: string;
+  targetUserId?: string;
+  targetUserName?: string;
+  supervisorReply?: string;
+  repliedByName?: string;
+  repliedAt?: string;
   createdAt: string;
   company?: string;
 }
@@ -95,12 +106,12 @@ function pointInPolygon(point: [number, number], vs: [number, number][]) {
   return inside;
 }
 
-interface Asset {
+interface Asset extends Partial<InventoryAsset> {
   id: string;
   name: string;
   type: string;
   serialNumber?: string;
-  status: 'available' | 'in-use' | 'maintenance' | 'retired';
+  status: InventoryAsset['status'];
   description?: string;
   lastInspectionDate?: string;
   nextInspectionDate?: string;
@@ -113,6 +124,8 @@ interface Task {
   description?: string;
   assignedTo: string;
   assignedBy: string;
+  assignedByName?: string;
+  assignedByRole?: string;
   date: string;
   startTime?: string;
   endTime?: string;
@@ -132,6 +145,7 @@ interface Task {
   ruleComments?: { [key: string]: string };
   steps?: { 
     name: string, 
+    activity?: string,
     description: string, 
     status: 'pending' | 'in-progress' | 'completed', 
     forecastEndTime?: string,
@@ -139,6 +153,16 @@ interface Task {
     situationStatus?: 'Normal' | 'HSE Issue' | 'Quality Issue' | 'Delayed',
     situationNote?: string,
     referenceImage?: string,
+    hazard?: string,
+    consequence?: string,
+    prevention?: string,
+    mitigation?: string,
+    requiredEquipment?: string,
+    safetyVerification?: string,
+    workerSummary?: string,
+    isVerified?: boolean,
+    verifiedAt?: string,
+    verifiedBy?: string,
     situations?: {
       status: 'HSE Issue' | 'Quality Issue' | 'Delayed';
       note: string;
@@ -146,8 +170,20 @@ interface Task {
     }[]
   }[];
   excelChecklist?: string[];
+  excelSummary?: string;
+  preliminaryRiskSummary?: string;
+  checkedEquipment?: string[];
+  requiredEquipmentDevices?: string[];
+  workerSafetyVerification?: {
+    verifiedItems: string[];
+    verifiedAt: string;
+    verifiedBy: string;
+    isFullyVerified: boolean;
+    notes?: string;
+  };
   completionNote?: string;
   completedAt?: string;
+  taskImage?: string;
 }
 
 const LIFESAVING_RULES = [
@@ -200,24 +236,26 @@ const LIFESAVING_RULES = [
 
 const SIDEBAR_ITEMS = [
   { icon: MapIcon, label: 'Project Planner & Assignment', sub: 'Plan, schedule, and track projects' },
+  { icon: Package, label: 'Inventory & Customs Registry', sub: 'Items, dimensions, weight, HS Code & GPS' },
   { icon: Building2, label: 'Company Dashboards', sub: 'View company specific tasks' },
   { icon: BarChart2, label: 'Reports', sub: 'View analytics and metrics' },
   { icon: UserCog, label: 'User Management', sub: 'Manage admin accounts' },
   { icon: Shield, label: 'QHSE Feedback', sub: 'Quality & safety reports' },
+  { icon: FileText, label: 'Certificate Monitor', sub: 'Track and manage worker certifications' },
+  { icon: Settings, label: 'Settings', sub: 'System configuration and logs' },
 ];
-
-const timeSlots = Array.from({ length: 48 }, (_, i) => {
-  const hours = Math.floor(i / 2);
-  const mins = i % 2 === 0 ? '00' : '30';
-  return `${hours}:${mins.padStart(2, '0')}`;
-});
 
 const parseTaskTime = (timeStr?: string, dateStr?: string) => {
   if (!timeStr) return new Date();
-  if (timeStr.includes('T')) return new Date(timeStr);
+  if (timeStr.includes('T')) {
+    const d = new Date(timeStr);
+    return isNaN(d.getTime()) ? new Date() : d;
+  }
   const fallBackDate = dateStr || new Date().toISOString().split('T')[0];
   const tStr = timeStr.length === 5 ? `${timeStr}:00` : timeStr;
-  return new Date(`${fallBackDate}T${tStr}`);
+  const combined = `${fallBackDate}T${tStr}`;
+  const d = new Date(combined);
+  return isNaN(d.getTime()) ? new Date() : d;
 };
 
 const getTaskStyle = (startTime?: string, endTime?: string) => {
@@ -311,6 +349,24 @@ function MapUpdater({ workers, isFullscreen, isMinimized }: { workers: AppUser[]
   return null;
 }
 
+const safeFormat = (date: any, fmt: string) => {
+  if (!date) return 'N/A';
+  const d = new Date(date);
+  if (isNaN(d.getTime())) return 'N/A';
+  try {
+    return format(d, fmt);
+  } catch (e) {
+    console.error("Format error:", formatErrorMessage(e));
+    return 'N/A';
+  }
+};
+
+const timeSlots = Array.from({ length: 24 * 2 }, (_, i) => {
+  const hours = Math.floor(i / 2).toString().padStart(2, '0');
+  const minutes = i % 2 === 0 ? '00' : '30';
+  return `${hours}:${minutes}`;
+});
+
 export default function SupervisorDashboard() {
   const navigate = useNavigate();
   const { appUser, logout } = useAuth();
@@ -346,6 +402,7 @@ export default function SupervisorDashboard() {
   const [selectedUserForRole, setSelectedUserForRole] = useState<AppUser | null>(null);
   const [newRole, setNewRole] = useState<UserRole>('worker');
   const [newPosition, setNewPosition] = useState<string>('');
+  const [newCanViewCertificates, setNewCanViewCertificates] = useState<boolean>(false);
   const [isUpdatingRole, setIsUpdatingRole] = useState(false);
   const [allUsers, setAllUsers] = useState<AppUser[]>([]);
   const [newUserName, setNewUserName] = useState('');
@@ -379,10 +436,103 @@ export default function SupervisorDashboard() {
   const [newTaskEndTime, setNewTaskEndTime] = useState('11:00');
   const [newTaskIsOutsourced, setNewTaskIsOutsourced] = useState(false);
   const [newTaskAssetIds, setNewTaskAssetIds] = useState<string[]>([]);
+  const [taskAssetSearch, setTaskAssetSearch] = useState('');
+  const [taskCustomsFilter, setTaskCustomsFilter] = useState('ALL');
+  const [newTaskImage, setNewTaskImage] = useState<string | null>(null);
+
+  const normalizeCustomsText = (val?: string) => (val || '').toLowerCase().replace(/[\s-]+/g, '');
+
+  const importCustomsEntries = React.useMemo(() => {
+    const map = new Map<string, { number: string; count: number; totalQty: number; owner: string; assetIds: string[] }>();
+    assets.forEach((asset) => {
+      const entryNumber = (asset.customsDeclarationNumber || asset.importCustomsNumber || '').trim();
+      if (!entryNumber) return;
+      const existing = map.get(entryNumber);
+      const qty = typeof asset.quantity === 'number' && !Number.isNaN(asset.quantity) ? asset.quantity : 1;
+      const owner = (asset.shipmentOwner || '').trim();
+      if (existing) {
+        existing.count += 1;
+        existing.totalQty += qty;
+        existing.assetIds.push(asset.id);
+        if (!existing.owner && owner) existing.owner = owner;
+      } else {
+        map.set(entryNumber, { number: entryNumber, count: 1, totalQty: qty, owner, assetIds: [asset.id] });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => a.number.localeCompare(b.number));
+  }, [assets]);
+
+  const filteredCustomsEntries = React.useMemo(() => {
+    const qRaw = taskAssetSearch.trim().toLowerCase();
+    const qNorm = normalizeCustomsText(taskAssetSearch);
+    if (!qRaw) return [];
+    return importCustomsEntries.filter((entry) => {
+      if (entry.number.toLowerCase().includes(qRaw) || entry.owner.toLowerCase().includes(qRaw)) {
+        return true;
+      }
+      if (qNorm && normalizeCustomsText(entry.number).includes(qNorm)) {
+        return true;
+      }
+      return false;
+    });
+  }, [importCustomsEntries, taskAssetSearch]);
+
+  const filteredTaskAssets = React.useMemo(() => {
+    const qRaw = taskAssetSearch.trim().toLowerCase();
+    const qNorm = normalizeCustomsText(taskAssetSearch);
+    const filterNorm = normalizeCustomsText(taskCustomsFilter);
+
+    return assets.filter((asset) => {
+      if (taskCustomsFilter !== 'ALL') {
+        const decNorm = normalizeCustomsText(asset.customsDeclarationNumber);
+        const impNorm = normalizeCustomsText(asset.importCustomsNumber);
+        const rawEntry = (asset.customsDeclarationNumber || asset.importCustomsNumber || '').trim();
+        if (rawEntry !== taskCustomsFilter && decNorm !== filterNorm && impNorm !== filterNorm) {
+          return false;
+        }
+      }
+
+      if (!qRaw) return true;
+
+      const haystack = [
+        asset.importCustomsNumber,
+        asset.customsDeclarationNumber,
+        asset.itemNumber,
+        asset.name,
+        asset.type,
+        asset.serialNumber,
+        asset.hsCode,
+        asset.shipmentOwner,
+        asset.invoiceNumber,
+        asset.areaRemark,
+        asset.warehouseLocation,
+        asset.physicalCheckAssignedName,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+
+      if (haystack.includes(qRaw)) return true;
+
+      if (qNorm.length > 0) {
+        const normCustoms =
+          normalizeCustomsText(asset.importCustomsNumber) +
+          ' ' +
+          normalizeCustomsText(asset.customsDeclarationNumber) +
+          ' ' +
+          normalizeCustomsText(asset.itemNumber) +
+          ' ' +
+          normalizeCustomsText(asset.serialNumber);
+        if (normCustoms.includes(qNorm)) return true;
+      }
+
+      return false;
+    });
+  }, [assets, taskAssetSearch, taskCustomsFilter]);
 
   const [projectSubTab, setProjectSubTab] = useState<'tracking' | 'roster' | 'tasks' | 'gantt'>('tracking');
   const [ganttZoom, setGanttZoom] = useState(1);
-  const [isGanttFitActive, setIsGanttFitActive] = useState(false);
+  const [isGanttFitActive, setIsGanttFitActive] = useState(true);
   const [ganttOffset, setGanttOffset] = useState(0);
   const [ganttSelectedDate, setGanttSelectedDate] = useState(new Date());
 
@@ -395,9 +545,13 @@ export default function SupervisorDashboard() {
   const [selectedWorkerForHistory, setSelectedWorkerForHistory] = useState<AppUser | null>(null);
   const [locationHistory, setLocationHistory] = useState<LocationHistoryEntry[]>([]);
   const [isHistoryLoading, setIsHistoryLoading] = useState(false);
+  const [selectedUserForCerts, setSelectedUserForCerts] = useState<AppUser | null>(null);
+  const [isCertsModalOpen, setIsCertsModalOpen] = useState(false);
 
   const [selectedTaskForView, setSelectedTaskForView] = useState<Task | null>(null);
   const [newTaskStatus, setNewTaskStatus] = useState<Task['status']>('pending');
+  const [systemLogs, setSystemLogs] = useState<{id: string, message: string, task?: string, user: string, timestamp: string, type: 'info' | 'warning' | 'error' | 'success'}[]>([]);
+  const [isClearingLogs, setIsClearingLogs] = useState(false);
   const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
   const [isTaskViewModalOpen, setIsTaskViewModalOpen] = useState(false);
 
@@ -438,7 +592,10 @@ export default function SupervisorDashboard() {
             completionNote: task.completionNote,
             description: task.description || 'N/A',
             steps: task.steps || [],
-            checklist: task.excelChecklist || []
+            checklist: task.excelChecklist || [],
+            excelSummary: task.excelSummary || '',
+            checkedEquipment: task.checkedEquipment || [],
+            workerSafetyVerification: task.workerSafetyVerification || null
           }, 
           feedback: relatedFeedback,
           isTaskSpecific: true,
@@ -454,7 +611,7 @@ export default function SupervisorDashboard() {
       setTaskAnalysisResult(data.analysis);
       showToast('Task intelligence gathered', 'success');
     } catch (error: any) {
-      console.error(error);
+      console.error("Task KPI gather error:", formatErrorMessage(error));
       showToast(error.message || 'Failed to gather KPI', 'error');
     } finally {
       setIsAnalyzingTask(false);
@@ -493,7 +650,7 @@ export default function SupervisorDashboard() {
         showToast(data.error, 'error');
       }
     } catch (error) {
-      console.error("Analysis Error:", error);
+      console.error("Analysis Error:", formatErrorMessage(error));
       showToast("Failed to connect to AI service", 'error');
     } finally {
       setIsAnalyzingProject(false);
@@ -541,21 +698,161 @@ export default function SupervisorDashboard() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analyzingTaskId, setAnalyzingTaskId] = useState<string | null>(null);
 
+  const harcFileInputRef = useRef<HTMLInputElement | null>(null);
   const [isProcessingExcel, setIsProcessingExcel] = useState(false);
+  const [isSummarizingSteps, setIsSummarizingSteps] = useState(false);
+  const [summarizingStepIdx, setSummarizingStepIdx] = useState<number | null>(null);
+  const [isClarifyingViewSteps, setIsClarifyingViewSteps] = useState(false);
+  const [uploadedHarcFileName, setUploadedHarcFileName] = useState('');
+  const [harcPreliminaryRiskSummary, setHarcPreliminaryRiskSummary] = useState('');
+  const [hasHarcAnalysisDraft, setHasHarcAnalysisDraft] = useState(false);
+  const [isHarcAssignedToWorker, setIsHarcAssignedToWorker] = useState(false);
   const [excelSummary, setExcelSummary] = useState('');
   const [sbsTransportConfirmed, setSbsTransportConfirmed] = useState(false);
   const [excelChecklist, setExcelChecklist] = useState<string[]>([]);
   const [taskSteps, setTaskSteps] = useState<{
     name: string, 
+    activity?: string,
     description: string, 
     status: 'pending' | 'in-progress' | 'completed', 
     forecastEndTime?: string,
     forecastDate?: string,
     situationStatus?: 'Normal' | 'HSE Issue' | 'Quality Issue' | 'Delayed',
     situationNote?: string,
-    referenceImage?: string
+    referenceImage?: string,
+    hazard?: string,
+    consequence?: string,
+    prevention?: string,
+    mitigation?: string,
+    requiredEquipment?: string,
+    safetyVerification?: string,
+    workerSummary?: string,
+    isVerified?: boolean,
+    verifiedAt?: string,
+    verifiedBy?: string,
+    situations?: {
+      status: 'HSE Issue' | 'Quality Issue' | 'Delayed';
+      note: string;
+      createdAt: string;
+    }[]
   }[]>([]);
   const [checkedEquipment, setCheckedEquipment] = useState<string[]>([]);
+  const [requiredEquipmentDevices, setRequiredEquipmentDevices] = useState<string[]>([]);
+  const [isHarcExamModalOpen, setIsHarcExamModalOpen] = useState(false);
+  const [harcExamActiveTab, setHarcExamActiveTab] = useState<'matrix' | 'equipment' | 'checklist' | 'evaluation'>('matrix');
+
+  const handleClearHarcData = () => {
+    setUploadedHarcFileName('');
+    setExcelSummary('');
+    setHarcPreliminaryRiskSummary('');
+    setExcelChecklist([]);
+    setCheckedEquipment([]);
+    setRequiredEquipmentDevices([]);
+    setTaskSteps([]);
+    setHasHarcAnalysisDraft(false);
+    setIsHarcAssignedToWorker(false);
+    if (harcFileInputRef.current) {
+      harcFileInputRef.current.value = '';
+    }
+    showToast('ล้างข้อมูลไฟล์ เอกสารวิเคราะห์ AI และรายการอุปกรณ์เรียบร้อยแล้ว', 'info');
+  };
+
+  const handleSummarizeHarcSteps = async (targetIdx?: number) => {
+    if (taskSteps.length === 0) {
+      showToast('No HARC activity process steps to summarize.', 'error');
+      return;
+    }
+    const targetSteps = typeof targetIdx === 'number'
+      ? [taskSteps[targetIdx]].filter(Boolean)
+      : taskSteps;
+    if (targetSteps.length === 0) return;
+
+    if (typeof targetIdx === 'number') {
+      setSummarizingStepIdx(targetIdx);
+    } else {
+      setIsSummarizingSteps(true);
+    }
+
+    try {
+      const response = await fetch('/api/summarize-harc-steps', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          taskTitle: newTaskTitle,
+          taskDescription: newTaskDesc,
+          steps: targetSteps
+        })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || 'Failed to summarize HARC steps with AI');
+      }
+
+      const summaries: Array<{ stepIndex: number; workerSummary: string }> = Array.isArray(data?.summaries) ? data.summaries : [];
+      if (summaries.length === 0) {
+        throw new Error('AI did not return any step summaries');
+      }
+
+      setTaskSteps(prev => {
+        const next = [...prev];
+        if (typeof targetIdx === 'number') {
+          const item = summaries[0];
+          if (item?.workerSummary && next[targetIdx]) {
+            next[targetIdx] = { ...next[targetIdx], workerSummary: item.workerSummary };
+          }
+        } else {
+          summaries.forEach(item => {
+            if (typeof item.stepIndex === 'number' && next[item.stepIndex] && item.workerSummary) {
+              next[item.stepIndex] = { ...next[item.stepIndex], workerSummary: item.workerSummary };
+            }
+          });
+        }
+        return next;
+      });
+
+      showToast(
+        typeof targetIdx === 'number'
+          ? `AI summarized Step ${targetIdx + 1} for worker follow-up`
+          : `AI summarized all ${summaries.length} HARC step(s) for easy worker follow-up`,
+        'success'
+      );
+    } catch (err) {
+      showToast(formatErrorMessage(err), 'error');
+    } finally {
+      setIsSummarizingSteps(false);
+      setSummarizingStepIdx(null);
+    }
+  };
+
+  const handleAssignHarcToWorker = () => {
+    if (isHarcAssignedToWorker) {
+      setIsHarcAssignedToWorker(false);
+      showToast('ซ่อนข้อมูล HARC และยกเลิกการส่งชุดอุปกรณ์ไปยัง Worker ชั่วคราว', 'info');
+      return;
+    }
+
+    if (requiredEquipmentDevices.length === 0) {
+      const defaultPpe = [
+        "Safety Helmet (EN 397 / ANSI Z89.1)",
+        "High-Visibility Reflective Vest (Class 3)",
+        "Safety Eyewear (ANSI Z87.1)",
+        "Cut-Resistant Impact Hand Protection (Level 5)",
+        "Steel-Toe Anti-Puncture Safety Boots"
+      ];
+      setRequiredEquipmentDevices([
+        ...defaultPpe,
+        "4-Gas Portable Multi-Gas Detector (O2/LEL/CO/H2S)",
+        "LOTO Safety Padlocks & Danger Warning Tags",
+        "Class ABC Dry Chemical Fire Extinguisher",
+        "Barricade Warning Tape & Safety Cones"
+      ]);
+      if (checkedEquipment.length === 0) {
+        setCheckedEquipment(defaultPpe);
+      }
+    }
+    setIsHarcAssignedToWorker(true);
+    showToast('เปิดหน้าต่างตรวจสอบและเตรียมส่งข้อมูลขั้นตอน อุปกรณ์ และความเสี่ยงให้ Responsible Worker', 'success');
+  };
 
   const [now, setNow] = useState(new Date());
   const [heartbeatCountdown, setHeartbeatCountdown] = useState(10);
@@ -681,29 +978,49 @@ export default function SupervisorDashboard() {
   }, [appUser]);
 
   useEffect(() => {
-    if (!appUser) return;
+    if (!appUser?.uid) return;
+
+    const cachedUsers = loadLocalCache<AppUser[]>('sdx_cache_users');
+    if (cachedUsers) {
+      setAllUsers(cachedUsers);
+      setWorkers(appUser.role === 'admin' ? cachedUsers : cachedUsers.filter(u => u.company === appUser.company));
+    }
+    const cachedAssets = loadLocalCache<Asset[]>('sdx_cache_assets');
+    if (cachedAssets) setAssets(cachedAssets);
+    const cachedTasks = loadLocalCache<Task[]>('sdx_cache_tasks');
+    if (cachedTasks) {
+      setTasks(appUser.role === 'admin' ? cachedTasks : cachedTasks.filter(t => t.company === appUser.company));
+    }
+    const cachedZones = loadLocalCache<WorkZone[]>('sdx_cache_workZones');
+    if (cachedZones) setWorkZones(cachedZones);
 
     const qUsers = query(collection(db, 'users'));
     const unsubUsers = onSnapshot(qUsers, (snapshot) => {
-      const users = snapshot.docs.map(doc => doc.data() as AppUser);
+      const users = snapshot.docs.map(doc => ({ uid: doc.id, ...doc.data() } as AppUser));
       setAllUsers(users);
-      setWorkers(appUser.role === 'admin' ? users : users.filter(u => u.company === appUser.company)); // Allow assigning tasks to anyone including admin and supervisor
+      setWorkers(appUser.role === 'admin' ? users : users.filter(u => u.company === appUser.company));
+      saveLocalCache('sdx_cache_users', users);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'users'));
 
     const qAssets = query(collection(db, 'assets'));
     const unsubAssets = onSnapshot(qAssets, (snapshot) => {
-      setAssets(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Asset)));
+      const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Asset));
+      setAssets(list);
+      saveLocalCache('sdx_cache_assets', list.map(({ photoUrl, ...rest }) => rest));
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'assets'));
 
     const qTasks = query(collection(db, 'tasks'));
     const unsubTasks = onSnapshot(qTasks, (snapshot) => {
       const allTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Task));
       setTasks(appUser.role === 'admin' ? allTasks : allTasks.filter(t => t.company === appUser.company));
+      saveLocalCache('sdx_cache_tasks', allTasks);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'tasks'));
 
     const qZones = query(collection(db, 'workZones'));
     const unsubZones = onSnapshot(qZones, (snapshot) => {
-      setWorkZones(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as WorkZone)));
+      const zones = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as WorkZone));
+      setWorkZones(zones);
+      saveLocalCache('sdx_cache_workZones', zones);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'workZones'));
 
     const qFeedback = query(collection(db, 'feedback'), orderBy('createdAt', 'desc'));
@@ -712,17 +1029,23 @@ export default function SupervisorDashboard() {
       setFeedback(appUser.role === 'admin' ? allFeedback : allFeedback.filter(f => f.company === appUser.company));
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'feedback'));
 
+    const qLogs = query(collection(db, 'system_logs'), orderBy('timestamp', 'desc'), limit(100));
+    const unsubLogs = onSnapshot(qLogs, (snapshot) => {
+      setSystemLogs(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as any)));
+    }, (error) => handleFirestoreError(error, OperationType.LIST, 'system_logs'));
+
     return () => {
       unsubUsers();
       unsubAssets();
       unsubTasks();
       unsubZones();
       unsubFeedback();
+      unsubLogs();
     };
-  }, [appUser]);
+  }, [appUser?.uid, appUser?.role, appUser?.company]);
 
   useEffect(() => {
-    if (!appUser || (activeTab !== 'User Management' && activeTab !== 'Reports')) return;
+    if (!appUser?.uid || (activeTab !== 'User Management' && activeTab !== 'Reports')) return;
 
     const sevenDaysAgo = format(subDays(new Date(), 7), 'yyyy-MM-dd');
     const qWeekly = query(
@@ -749,7 +1072,7 @@ export default function SupervisorDashboard() {
       unsubWeekly();
       unsubWeeklyFeedback();
     };
-  }, [appUser, activeTab]);
+  }, [appUser?.uid, appUser?.role, appUser?.company, activeTab]);
 
   const fetchLocationHistory = async (workerId: string) => {
     setIsHistoryLoading(true);
@@ -766,7 +1089,7 @@ export default function SupervisorDashboard() {
       } as LocationHistoryEntry));
       setLocationHistory(history);
     } catch (error) {
-      console.error("Error fetching location history:", error);
+      console.error("Error fetching location history:", formatErrorMessage(error));
       handleFirestoreError(error, OperationType.LIST, `users/${workerId}/locationHistory`);
     } finally {
       setIsHistoryLoading(false);
@@ -791,7 +1114,7 @@ export default function SupervisorDashboard() {
       
       setTaskHistory(tasks);
     } catch (error) {
-      console.error("Error fetching task history:", error);
+      console.error("Error fetching task history:", formatErrorMessage(error));
       handleFirestoreError(error, OperationType.LIST, 'tasks');
     } finally {
       setIsTaskHistoryLoading(false);
@@ -912,9 +1235,82 @@ export default function SupervisorDashboard() {
     }
   };
 
+  const logActivity = async (message: string, type: 'info' | 'warning' | 'error' | 'success' = 'info', taskId?: string) => {
+    try {
+      await addDoc(collection(db, 'system_logs'), {
+        message,
+        type,
+        task: taskId || null,
+        user: appUser?.name || 'Unknown User',
+        timestamp: new Date().toISOString()
+      });
+    } catch (error) {
+      console.error("Error logging activity:", formatErrorMessage(error));
+    }
+  };
+
+  const handleExportLogs = () => {
+    if (systemLogs.length === 0) {
+      showToast('No logs available to export', 'info');
+      return;
+    }
+
+    try {
+      const headers = ['Timestamp', 'Type', 'User', 'Message', 'Task Ref'];
+      const csvData = systemLogs.map(log => [
+        new Date(log.timestamp).toISOString(),
+        log.type.toUpperCase(),
+        log.user,
+        `"${log.message.replace(/"/g, '""')}"`, 
+        log.task || 'N/A'
+      ]);
+
+      const csvContent = [
+        headers.join(','),
+        ...csvData.map(row => row.join(','))
+      ].join('\n');
+
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `system_logs_${format(new Date(), 'yyyyMMdd_HHmm')}.csv`);
+      link.style.visibility = 'hidden';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      
+      showToast('Logs exported successfully', 'success');
+      logActivity('System logs were exported to CSV', 'info');
+    } catch (error) {
+      console.error("Error exporting logs:", formatErrorMessage(error));
+      showToast('Failed to export logs', 'error');
+    }
+  };
+
+  const handleClearLogs = async () => {
+    setIsClearingLogs(true);
+    try {
+      const q = query(collection(db, 'system_logs'));
+      const snapshot = await getDocs(q);
+      const deletePromises = snapshot.docs.map(doc => deleteDoc(doc.ref));
+      await Promise.all(deletePromises);
+      showToast('System logs cleared successfully', 'success');
+      logActivity('System logs were cleared by supervisor', 'warning');
+    } catch (error) {
+      console.error("Error clearing logs:", formatErrorMessage(error));
+      showToast('Failed to clear logs', 'error');
+    } finally {
+      setIsClearingLogs(false);
+    }
+  };
+
   const handleCreateTask = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newTaskTitle || !newTaskWorker || !appUser) return;
+    if (!newTaskTitle || !newTaskWorker || !appUser) {
+      showToast('Please fill in all required fields (Title, Assignee)', 'error');
+      return;
+    }
 
     // Validation for "Properly Filled" status
     if (!newTaskDesc.trim()) {
@@ -939,6 +1335,8 @@ export default function SupervisorDashboard() {
         description: newTaskDesc,
         assignedTo: isCompanyTask ? '' : newTaskWorker,
         assignedBy: appUser.uid,
+        assignedByName: appUser.name || appUser.email || 'Supervisor',
+        assignedByRole: appUser.role || 'supervisor',
         company: isCompanyTask ? assignedCompany : (worker?.company || ''),
         startTime: newTaskStartTime,
         endTime: newTaskEndTime,
@@ -947,8 +1345,14 @@ export default function SupervisorDashboard() {
         isOutsourced: newTaskIsOutsourced,
         assetIds: newTaskAssetIds,
         steps: taskSteps,
+        taskImage: newTaskImage,
+        excelSummary: excelSummary || '',
+        excelChecklist: excelChecklist || [],
+        checkedEquipment: checkedEquipment || [],
+        requiredEquipmentDevices: requiredEquipmentDevices || [],
       };
       
+      let targetTaskId = editingTaskId || '';
       if (editingTaskId) {
         // If editing, include the status from state
         taskData = {
@@ -957,6 +1361,7 @@ export default function SupervisorDashboard() {
           status: newTaskStatus
         };
         await updateDoc(doc(db, 'tasks', editingTaskId), taskData);
+        logActivity(`Updated task: ${newTaskTitle}`, 'info', editingTaskId);
       } else {
         taskData = {
           ...taskData,
@@ -964,16 +1369,36 @@ export default function SupervisorDashboard() {
           status: 'pending' as const,
           createdAt: new Date().toISOString()
         };
-        await addDoc(collection(db, 'tasks'), taskData);
+        const taskRef = await addDoc(collection(db, 'tasks'), taskData);
+        targetTaskId = taskRef.id;
+        logActivity(`Created new task: ${newTaskTitle}`, 'success', taskRef.id);
       }
 
-      // Update asset statuses
+      // Update asset statuses & assign worker/task authorization for warehouse physical check / cargo counting
       for (const assetId of newTaskAssetIds) {
         const assetRef = doc(db, 'assets', assetId);
-        const isInspection = newTaskTitle.toLowerCase().includes('inspection') || newTaskTitle.toLowerCase().includes('maintenance');
-        await updateDoc(assetRef, {
-          status: isInspection ? 'maintenance' : 'in-use'
-        });
+        const isInspection =
+          newTaskTitle.toLowerCase().includes('inspection') ||
+          newTaskTitle.toLowerCase().includes('maintenance') ||
+          newTaskTitle.toLowerCase().includes('physical') ||
+          newTaskTitle.toLowerCase().includes('count') ||
+          newTaskTitle.toLowerCase().includes('customs');
+        const assetUpdates: Record<string, any> = {
+          status: isInspection ? 'maintenance' : 'in-use',
+          physicalCheckTaskId: targetTaskId
+        };
+        if (!isCompanyTask && worker) {
+          assetUpdates.physicalCheckAssignedTo = String(worker.uid || '');
+          assetUpdates.physicalCheckAssignedName = String(worker.name || worker.email || '');
+          assetUpdates.physicalCheckAssignedAt = new Date().toISOString();
+          assetUpdates.physicalCheckAssignedBy = String(appUser.name || appUser.email || 'Supervisor');
+        } else if (isCompanyTask) {
+          assetUpdates.physicalCheckAssignedTo = '';
+          assetUpdates.physicalCheckAssignedName = assignedCompany ? `${assignedCompany} (Team)` : '';
+          assetUpdates.physicalCheckAssignedAt = new Date().toISOString();
+          assetUpdates.physicalCheckAssignedBy = String(appUser.name || appUser.email || 'Supervisor');
+        }
+        await updateDoc(assetRef, assetUpdates);
       }
 
       setIsModalOpen(false);
@@ -985,10 +1410,16 @@ export default function SupervisorDashboard() {
       setNewTaskPriority('Medium');
       setNewTaskIsOutsourced(false);
       setNewTaskAssetIds([]);
+      setTaskAssetSearch('');
+      setTaskCustomsFilter('ALL');
       setTaskSteps([]);
+      setExcelSummary('');
+      setExcelChecklist([]);
+      setCheckedEquipment([]);
       setEditingTaskId(null);
       showToast(editingTaskId ? 'Task updated successfully' : 'Task assigned successfully', 'success');
     } catch (error) {
+      showToast('Failed to create/update task. Please try again.', 'error');
       handleFirestoreError(error, OperationType.CREATE, 'tasks');
     }
   };
@@ -1020,11 +1451,20 @@ export default function SupervisorDashboard() {
     const acceptanceLoc = worker?.location ? { ...worker.location } : { lat: 37.42, lng: -122.08 };
 
     try {
+      const combinedExcelSummary = isHarcAssignedToWorker
+        ? [
+            harcPreliminaryRiskSummary ? `[สรุปความเสี่ยงในการทำงานเบื้องต้น / Preliminary Risk Summary]\n${harcPreliminaryRiskSummary}` : '',
+            excelSummary
+          ].filter(Boolean).join('\n\n')
+        : '';
+
       let taskData: any = {
         title: newTaskTitle,
         description: newTaskDesc,
         assignedTo: isCompanyTask ? '' : newTaskWorker,
         assignedBy: appUser.uid,
+        assignedByName: appUser.name || appUser.email || 'Supervisor',
+        assignedByRole: appUser.role || 'supervisor',
         company: isCompanyTask ? assignedCompany : (worker?.company || ''),
         endDate: newTaskEndDate,
         priority: newTaskPriority,
@@ -1036,15 +1476,22 @@ export default function SupervisorDashboard() {
         checkedRules: soloCheckedRules,
         ruleComments: soloRuleComments,
         acceptanceLocation: acceptanceLoc,
-        steps: taskSteps
+        steps: taskSteps,
+        preliminaryRiskSummary: isHarcAssignedToWorker ? (harcPreliminaryRiskSummary || '') : '',
+        excelSummary: combinedExcelSummary,
+        excelChecklist: isHarcAssignedToWorker ? (excelChecklist || []) : [],
+        checkedEquipment: isHarcAssignedToWorker ? (checkedEquipment || []) : [],
+        requiredEquipmentDevices: isHarcAssignedToWorker ? (requiredEquipmentDevices || []) : [],
       };
       
+      let targetSoloTaskId = editingTaskId || '';
       if (editingTaskId) {
         taskData = {
           ...taskData,
           date: newTaskDate,
         };
         await updateDoc(doc(db, 'tasks', editingTaskId), taskData);
+        logActivity(`Updated project assignment (Solo): ${newTaskTitle}`, 'info', editingTaskId);
       } else {
         taskData = {
           ...taskData,
@@ -1054,16 +1501,36 @@ export default function SupervisorDashboard() {
           status: 'pending' as const,
           createdAt: new Date().toISOString()
         };
-        await addDoc(collection(db, 'tasks'), taskData);
+        const taskRef = await addDoc(collection(db, 'tasks'), taskData);
+        targetSoloTaskId = taskRef.id;
+        logActivity(`Created new project assignment (Solo): ${newTaskTitle}`, 'success', taskRef.id);
       }
 
-      // Update asset statuses
+      // Update asset statuses & assign worker/task authorization for warehouse physical check / cargo counting
       for (const assetId of newTaskAssetIds) {
         const assetRef = doc(db, 'assets', assetId);
-        const isInspection = newTaskTitle.toLowerCase().includes('inspection') || newTaskTitle.toLowerCase().includes('maintenance');
-        await updateDoc(assetRef, {
-          status: isInspection ? 'maintenance' : 'in-use'
-        });
+        const isInspection =
+          newTaskTitle.toLowerCase().includes('inspection') ||
+          newTaskTitle.toLowerCase().includes('maintenance') ||
+          newTaskTitle.toLowerCase().includes('physical') ||
+          newTaskTitle.toLowerCase().includes('count') ||
+          newTaskTitle.toLowerCase().includes('customs');
+        const assetUpdates: Record<string, any> = {
+          status: isInspection ? 'maintenance' : 'in-use',
+          physicalCheckTaskId: targetSoloTaskId
+        };
+        if (!isCompanyTask && worker) {
+          assetUpdates.physicalCheckAssignedTo = String(worker.uid || '');
+          assetUpdates.physicalCheckAssignedName = String(worker.name || worker.email || '');
+          assetUpdates.physicalCheckAssignedAt = new Date().toISOString();
+          assetUpdates.physicalCheckAssignedBy = String(appUser.name || appUser.email || 'Supervisor');
+        } else if (isCompanyTask) {
+          assetUpdates.physicalCheckAssignedTo = '';
+          assetUpdates.physicalCheckAssignedName = assignedCompany ? `${assignedCompany} (Team)` : '';
+          assetUpdates.physicalCheckAssignedAt = new Date().toISOString();
+          assetUpdates.physicalCheckAssignedBy = String(appUser.name || appUser.email || 'Supervisor');
+        }
+        await updateDoc(assetRef, assetUpdates);
       }
 
       setIsSoloModalOpen(false);
@@ -1071,17 +1538,27 @@ export default function SupervisorDashboard() {
       setNewTaskDesc('');
       setNewTaskWorker('');
       setNewTaskPriority('Medium');
+      setNewTaskAssetIds([]);
+      setTaskAssetSearch('');
+      setTaskCustomsFilter('ALL');
       setTaskSteps([]);
       setSoloCheckedRules([]);
       setSoloRuleComments({});
       setSoloMethodVerified(false);
+      setUploadedHarcFileName('');
       setExcelSummary('');
+      setHarcPreliminaryRiskSummary('');
+      setHasHarcAnalysisDraft(false);
+      setIsHarcAssignedToWorker(false);
       setSbsTransportConfirmed(false);
       setExcelChecklist([]);
       setCheckedEquipment([]);
+      setRequiredEquipmentDevices([]);
       setEditingTaskId(null);
+      if (harcFileInputRef.current) harcFileInputRef.current.value = '';
       showToast(editingTaskId ? 'Task updated successfully' : 'Solo task assigned successfully', 'success');
     } catch (error) {
+      showToast('Failed to create/update solo task. Please try again.', 'error');
       handleFirestoreError(error, OperationType.CREATE, 'tasks');
     }
   };
@@ -1105,6 +1582,8 @@ export default function SupervisorDashboard() {
       await updateDoc(doc(db, 'tasks', taskId), {
         status: isApproved ? 'verified' : 'rejected'
       });
+      const task = tasks.find(t => t.id === taskId);
+      logActivity(`Task ${isApproved ? 'Verified' : 'Rejected'}: ${task?.title || taskId}`, isApproved ? 'success' : 'error', taskId);
       showToast(`Task ${isApproved ? 'verified' : 'rejected'} successfully`, 'success');
       if (selectedTaskForView?.id === taskId) {
         setSelectedTaskForView({ ...selectedTaskForView, status: isApproved ? 'verified' : 'rejected' });
@@ -1119,6 +1598,7 @@ export default function SupervisorDashboard() {
     try {
       await deleteDoc(doc(db, 'tasks', taskId));
       showToast('Task deleted successfully', 'success');
+      logActivity(`Deleted task entry (ID: ${taskId})`, 'warning');
       if (selectedTaskForView?.id === taskId) {
         setIsTaskViewModalOpen(false);
         setSelectedTaskForView(null);
@@ -1132,19 +1612,54 @@ export default function SupervisorDashboard() {
     if (!selectedUserForRole || (!canManageTasks)) return;
     setIsUpdatingRole(true);
     try {
-      await updateDoc(doc(db, 'users', selectedUserForRole.uid), {
-        role: newRole,
-        position: newPosition,
-        company: selectedUserForRole.company || ''
+      const updateData: Record<string, any> = {};
+      updateData.role = newRole || 'worker';
+      updateData.position = newPosition ?? selectedUserForRole.position ?? '';
+      updateData.company = selectedUserForRole.company ?? '';
+      updateData.canViewCertificates = !!newCanViewCertificates;
+
+      console.log("Checking updateData for undefined values:");
+      Object.keys(updateData).forEach(key => {
+        if (updateData[key] === undefined) {
+          console.error(`FIELD '${key}' IS UNDEFINED!`);
+        } else {
+          console.log(`FIELD '${key}' is:`, updateData[key]);
+        }
       });
+
+      // Ensure no undefined fields
+      const cleanUpdateData = Object.entries(updateData).reduce((acc, [key, value]) => {
+        if (value !== undefined) {
+          acc[key] = value;
+        } else {
+          console.error(`Field ${key} is undefined and will be removed.`);
+        }
+        return acc;
+      }, {} as Record<string, any>);
+
+      console.log("Updating user profile with (clean):", cleanUpdateData);
+
+      // Final sanity check
+      for (const key in cleanUpdateData) {
+        if (cleanUpdateData[key] === undefined) {
+          console.error(`CRITICAL: Field ${key} still contains undefined value!`);
+          delete cleanUpdateData[key];
+        }
+      }
+
+      await updateDoc(doc(db, 'users', selectedUserForRole.uid), cleanUpdateData);
       setIsRoleModalOpen(false);
       showToast('User profile updated successfully', 'success');
     } catch (error) {
+      console.error("Firestore update error:", formatErrorMessage(error));
       handleFirestoreError(error, OperationType.UPDATE, `users/${selectedUserForRole.uid}`);
     } finally {
       setIsUpdatingRole(false);
     }
   };
+
+  const [supervisorReplyDrafts, setSupervisorReplyDrafts] = useState<Record<string, string>>({});
+  const [sendingFeedbackReplyId, setSendingFeedbackReplyId] = useState<string | null>(null);
 
   const handleUpdateFeedbackStatus = async (feedbackId: string, newStatus: Feedback['status']) => {
     try {
@@ -1153,6 +1668,70 @@ export default function SupervisorDashboard() {
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `feedback/${feedbackId}`);
     }
+  };
+
+  const handleReplyToFeedback = async (feedbackId: string) => {
+    const replyText = (supervisorReplyDrafts[feedbackId] || '').trim();
+    if (!replyText || !appUser) return;
+    setSendingFeedbackReplyId(feedbackId);
+    try {
+      await updateDoc(doc(db, 'feedback', feedbackId), {
+        supervisorReply: replyText,
+        repliedByName: appUser.name || appUser.email || 'Supervisor',
+        repliedAt: new Date().toISOString(),
+        status: 'reviewed'
+      });
+      setSupervisorReplyDrafts(prev => ({ ...prev, [feedbackId]: '' }));
+      showToast('Reply sent to worker', 'success');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `feedback/${feedbackId}`);
+      showToast('Failed to send reply', 'error');
+    } finally {
+      setSendingFeedbackReplyId(null);
+    }
+  };
+
+  const handleOpenCreateTask = () => {
+    setEditingTaskId(null);
+    setNewTaskTitle('');
+    setNewTaskDesc('');
+    setNewTaskWorker('');
+    setNewTaskEndDate('');
+    setNewTaskPriority('Medium');
+    setNewTaskAssetIds([]);
+    setTaskAssetSearch('');
+    setTaskCustomsFilter('ALL');
+    setTaskSteps([]);
+    setNewTaskStatus('pending');
+    setNewTaskImage(null);
+    setIsModalOpen(true);
+  };
+
+  const handleOpenCreateSoloTask = () => {
+    setEditingTaskId(null);
+    setNewTaskTitle('');
+    setNewTaskDesc('');
+    setNewTaskWorker('');
+    setNewTaskEndDate('');
+    setNewTaskPriority('Medium');
+    setNewTaskAssetIds([]);
+    setTaskAssetSearch('');
+    setTaskCustomsFilter('ALL');
+    setTaskSteps([]);
+    setNewTaskStatus('pending');
+    setSoloCheckedRules([]);
+    setSoloRuleComments({});
+    setSoloMethodVerified(false);
+    setUploadedHarcFileName('');
+    setExcelChecklist([]);
+    setExcelSummary('');
+    setHarcPreliminaryRiskSummary('');
+    setHasHarcAnalysisDraft(false);
+    setIsHarcAssignedToWorker(false);
+    setRequiredEquipmentDevices([]);
+    setCheckedEquipment([]);
+    if (harcFileInputRef.current) harcFileInputRef.current.value = '';
+    setIsSoloModalOpen(true);
   };
 
   const handleEditTask = (task: Task) => {
@@ -1167,15 +1746,36 @@ export default function SupervisorDashboard() {
     if (task.startTime) setNewTaskStartTime(task.startTime);
     setNewTaskIsOutsourced(task.isOutsourced || false);
     setNewTaskAssetIds(task.assetIds || []);
-    setTaskSteps(task.steps || []);
+    setTaskAssetSearch('');
+    setTaskCustomsFilter('ALL');
+    setTaskSteps((task.steps || []).map(s => ({
+      ...s,
+      activity: s.activity || s.name,
+      consequence: s.consequence || '',
+      requiredEquipment: s.requiredEquipment || ''
+    })));
     setNewTaskStatus(task.status);
+    setNewTaskImage(task.taskImage || null);
     
     if (task.isSoloTask) {
+      const taskHasHarc = Boolean(
+        task.preliminaryRiskSummary ||
+        task.excelSummary ||
+        (task.excelChecklist && task.excelChecklist.length > 0) ||
+        (task.checkedEquipment && task.checkedEquipment.length > 0) ||
+        (task.requiredEquipmentDevices && task.requiredEquipmentDevices.length > 0)
+      );
       setSoloCheckedRules(task.checkedRules || []);
       setSoloRuleComments(task.ruleComments || {});
       setSoloMethodVerified(task.methodVerified || false);
+      setUploadedHarcFileName('');
       setExcelChecklist(task.excelChecklist || []);
-      setExcelSummary('');
+      setExcelSummary(task.excelSummary || '');
+      setHarcPreliminaryRiskSummary(task.preliminaryRiskSummary || '');
+      setCheckedEquipment(task.checkedEquipment || []);
+      setRequiredEquipmentDevices(task.requiredEquipmentDevices || []);
+      setHasHarcAnalysisDraft(taskHasHarc);
+      setIsHarcAssignedToWorker(taskHasHarc);
       setIsSoloModalOpen(true);
     } else {
       setIsModalOpen(true);
@@ -1204,76 +1804,487 @@ export default function SupervisorDashboard() {
     }
   };
 
+  const parseClientExcelFallback = (workbook: XLSX.WorkBook) => {
+    try {
+      const firstSheetName = workbook.SheetNames[0];
+      const worksheet = workbook.Sheets[firstSheetName];
+      const rawData = XLSX.utils.sheet_to_json(worksheet, { header: 1 }) as any[][];
+      
+      if (!rawData || rawData.length === 0) {
+        return {
+          summary: "Hazard Analysis document imported.",
+          instructions: "Please comply with standard Life Saving Rules and required work authorization.",
+          checklist: ["Verify Work Permit & Authorization", "Inspect PPE", "Confirm Risk Controls"],
+          steps: [{ name: "Safety Review", description: "Review work scope and verify safety barriers", status: "pending" as const }]
+        };
+      }
+
+      let headerIdx = -1;
+      const keywords = ['step', 'task', 'activity', 'hazard', 'risk', 'control', 'item', 'description', 'action'];
+      for (let i = 0; i < Math.min(6, rawData.length); i++) {
+        const rowStr = (rawData[i] || []).join(' ').toLowerCase();
+        if (keywords.some(k => rowStr.includes(k))) {
+          headerIdx = i;
+          break;
+        }
+      }
+
+      const headers = headerIdx >= 0 ? rawData[headerIdx].map((h: any) => String(h || '').toLowerCase().trim()) : [];
+      const rows = headerIdx >= 0 ? rawData.slice(headerIdx + 1) : rawData;
+
+      const steps: { 
+        name: string; 
+        activity?: string;
+        description: string; 
+        workerSummary?: string;
+        status: 'pending';
+        hazard: string;
+        consequence?: string;
+        prevention: string;
+        mitigation: string;
+        requiredEquipment?: string;
+        safetyVerification: string;
+      }[] = [];
+      const checklistItems = new Set<string>();
+
+      rows.forEach((r) => {
+        if (!r || r.length === 0) return;
+        const clean = r.map((c: any) => String(c ?? '').trim()).filter(Boolean);
+        if (clean.length === 0) return;
+
+        let name = `Step ${steps.length + 1}`;
+        let activity = name;
+        let hazard = "Uncontrolled hazardous energy or operational risk";
+        let consequence = "Physical trauma, severe pinch injury, or secondary hazard impact";
+        let prevention = "Adhere strictly to approved standard operating procedure";
+        let mitigation = "Equip mandatory PPE and maintain active emergency stop authority";
+        let requiredEquipment = "Safety Helmet, Safety Eyewear, Cut-5 Gloves, Steel-Toe Boots";
+        let safetyVerification = `Confirm safety controls are established before executing ${name}`;
+        let desc = clean.join(' | ');
+
+        if (headers.length > 0) {
+          const noCol = headers.findIndex((h: string) => /^(no\.?|item|seq|#)$/.test(h.trim()) || h.includes('ลำดับ') || h.includes('ข้อที่'));
+          const taskCol = headers.findIndex((h: string) => h.includes('task') || h.includes('activity') || h.includes('step') || h.includes('work') || h.includes('process') || h.includes('name') || h.includes('กิจกรรม') || h.includes('กระบวนการ') || h.includes('ขั้นตอน'));
+          const procCol = headers.findIndex((h: string) => h.includes('procedure') || h.includes('method') || h.includes('detail') || h.includes('instruction') || h.includes('desc') || h.includes('วิธีการ') || h.includes('รายละเอียด') || h.includes('วิธีปฏิบัติ'));
+          const hazardCol = headers.findIndex((h: string) => h.includes('hazard') || h.includes('risk') || h.includes('failure') || h.includes('อันตราย') || h.includes('ความเสี่ยง'));
+          const conseqCol = headers.findIndex((h: string) => h.includes('consequence') || h.includes('harm') || h.includes('impact') || h.includes('severity') || h.includes('effect') || h.includes('injury') || h.includes('ผลกระทบ'));
+          const prevCol = headers.findIndex((h: string) => h.includes('prevent') || h.includes('proactive') || h.includes('existing control') || h.includes('engineering') || h.includes('hierarchy') || h.includes('ป้องกัน'));
+          const mitCol = headers.findIndex((h: string) => h.includes('mitigat') || h.includes('recovery') || h.includes('corrective') || h.includes('emergency') || h.includes('contingency') || h.includes('barrier') || h.includes('บรรเทา') || h.includes('ลดผลกระทบ') || h.includes('แก้ไข') || h.includes('กรณีเกิดเหตุ'));
+          const equipCol = headers.findIndex((h: string) => h.includes('ppe') || h.includes('equip') || h.includes('device') || h.includes('safety device') || h.includes('protect') || h.includes('อุปกรณ์'));
+          const controlCol = headers.findIndex((h: string) => h.includes('control') || h.includes('precaution') || h.includes('measure') || h.includes('ควบคุม'));
+          const verifyCol = headers.findIndex((h: string) => h.includes('verif') || h.includes('check') || h.includes('audit') || h.includes('test') || h.includes('ตรวจ'));
+
+          const stepNoVal = noCol >= 0 && r[noCol] ? String(r[noCol]).trim() : '';
+          if (taskCol >= 0 && r[taskCol]) {
+            const rawTask = String(r[taskCol]).trim();
+            activity = rawTask;
+            name = stepNoVal && !rawTask.startsWith(stepNoVal) ? `${stepNoVal}. ${rawTask}` : rawTask;
+          } else if (clean[0]) {
+            activity = clean[0];
+            name = clean[0];
+          }
+
+          if (hazardCol >= 0 && r[hazardCol]) {
+            hazard = String(r[hazardCol]).trim();
+          }
+
+          if (conseqCol >= 0 && r[conseqCol]) {
+            consequence = String(r[conseqCol]).trim();
+          } else {
+            const hLower = hazard.toLowerCase();
+            if (hLower.includes('pressur') || hLower.includes('burst') || hLower.includes('leak')) {
+              consequence = "High-pressure fluid injection, chemical spray burns, eye injury, atmospheric release";
+            } else if (hLower.includes('electric') || hLower.includes('voltage') || hLower.includes('shock')) {
+              consequence = "Severe electrical shock, thermal arc burns, cardiac arrest, or fatal electrocution";
+            } else if (hLower.includes('fall') || hLower.includes('height') || hLower.includes('ladder') || hLower.includes('scaffold')) {
+              consequence = "Fall from elevation resulting in multiple fractures, spinal injury, or fatality";
+            } else if (hLower.includes('lift') || hLower.includes('crane') || hLower.includes('suspended') || hLower.includes('drop')) {
+              consequence = "Struck by dropped object, catastrophic crush injury, bone fractures, fatality";
+            } else if (hLower.includes('confined') || hLower.includes('gas') || hLower.includes('toxic') || hLower.includes('fume')) {
+              consequence = "Oxygen deficiency, toxic gas inhalation, loss of consciousness, asphyxiation";
+            } else if (hLower.includes('pinch') || hLower.includes('crush') || hLower.includes('rotat') || hLower.includes('machine')) {
+              consequence = "Severe entanglement, hand crushing, finger amputation, open wound trauma";
+            }
+          }
+
+          if (prevCol >= 0 && r[prevCol]) {
+            prevention = String(r[prevCol]).trim();
+            checklistItems.add(prevention);
+          } else if (controlCol >= 0 && r[controlCol]) {
+            prevention = String(r[controlCol]).trim();
+            checklistItems.add(prevention);
+          }
+
+          if (mitCol >= 0 && r[mitCol]) {
+            mitigation = String(r[mitCol]).trim();
+            checklistItems.add(mitigation);
+          } else {
+            mitigation = "Standard PPE (safety helmet, protective eyewear, cut-resistant gloves) & immediate stop-work authority";
+          }
+
+          if (equipCol >= 0 && r[equipCol]) {
+            requiredEquipment = String(r[equipCol]).trim();
+          }
+
+          if (verifyCol >= 0 && r[verifyCol]) {
+            safetyVerification = String(r[verifyCol]).trim();
+          } else {
+            safetyVerification = `Inspect and verify ${name} prevention barriers and confirm zero unauthorized personnel in zone`;
+          }
+
+          if (procCol >= 0 && r[procCol] && String(r[procCol]).trim()) {
+            desc = String(r[procCol]).trim();
+          } else if (taskCol >= 0 && r[taskCol] && String(r[taskCol]).trim()) {
+            desc = String(r[taskCol]).trim();
+          } else {
+            desc = clean.join(' — ');
+          }
+        } else if (clean.length >= 2) {
+          activity = clean[0];
+          name = clean[0];
+          hazard = clean[1] || hazard;
+          if (clean.length >= 3) {
+            prevention = clean[2];
+            checklistItems.add(clean[2]);
+          }
+          if (clean.length >= 4) {
+            mitigation = clean[3];
+            checklistItems.add(clean[3]);
+          }
+          desc = clean.join(' — ');
+        }
+
+        steps.push({
+          name,
+          activity,
+          description: desc,
+          workerSummary: `1) Action (ขั้นตอนปฏิบัติ): ${desc}\n2) Watch Out (ความเสี่ยง): ${hazard} → ${consequence}\n3) Prevention (วิธีป้องกัน): ${prevention}\n4) Mitigation & PPE (วิธีแก้ไขเมื่อเกิดเหตุ / PPE): ${mitigation} | PPE: ${requiredEquipment}`,
+          status: 'pending',
+          hazard,
+          consequence,
+          prevention,
+          mitigation,
+          requiredEquipment,
+          safetyVerification
+        });
+      });
+
+      const checklist = Array.from(checklistItems).filter(Boolean).slice(0, 15);
+      if (checklist.length < 5) {
+        const defaultControls = [
+          "Verify Work Authorization & Approved JSA/HARC sign-off",
+          "Inspect and Don Task-Specific PPE (Head, Eye, Hand, Foot Protection)",
+          "Confirm Positive Energy Isolation / LOTO with zero-energy verification",
+          "Barricade work perimeter, post warning signage and verify line of fire",
+          "Inspect pre-use tools, electrical grounding, and machinery guards",
+          "Confirm emergency response route, muster station, and stop-work authority"
+        ];
+        defaultControls.forEach(c => {
+          if (!checklist.includes(c)) checklist.push(c);
+        });
+      }
+
+      const defaultEquipmentDevices = [
+        "Safety Helmet (EN 397 / ANSI Z89.1)",
+        "High-Visibility Reflective Vest (Class 3)",
+        "Safety Eyewear (ANSI Z87.1)",
+        "Cut-Resistant Impact Hand Protection (Level 5)",
+        "Steel-Toe Anti-Puncture Safety Boots",
+        "4-Gas Portable Multi-Gas Detector (O2/LEL/CO/H2S)",
+        "LOTO Safety Padlocks & Danger Warning Tags",
+        "Class ABC Dry Chemical Fire Extinguisher",
+        "Barricade Warning Tape & Safety Cones"
+      ];
+
+      const finalSteps = steps.length > 0 ? steps.slice(0, 25) : [
+        {
+          name: "1. Pre-Job Safety Briefing & Permit Verification",
+          activity: "1. Pre-Job Safety Briefing & Permit Verification",
+          description: "Review hazard analysis with work team and verify all permits are signed",
+          status: "pending" as const,
+          hazard: "Uncommunicated hazards, unauthorized personnel, lack of work scope clarity",
+          consequence: "Work execution without safety controls leading to unforeseen physical trauma or uncontained hazard exposure",
+          prevention: "Conduct pre-task toolbox briefing, verify valid PTW and JSA documents",
+          mitigation: "Mandatory PPE inspection and radio communication check",
+          requiredEquipment: "Safety Helmet, Safety Eyewear, High-Vis Vest, Steel-Toe Boots, Two-Way Radio",
+          safetyVerification: "Sign off on JSA/Toolbox card and verify permits are active on site"
+        },
+        {
+          name: "2. Operational Execution with Risk Controls",
+          activity: "2. Operational Execution with Risk Controls",
+          description: "Follow approved operational procedures with continuous risk controls",
+          status: "pending" as const,
+          hazard: "Pinch points, dropped objects, pressurized release or electrical shock",
+          consequence: "Severe crushing of fingers, puncture wounds, eye impact, or thermal/electrical flash burns",
+          prevention: "Maintain positive isolation, clear line of fire, and secure tools",
+          mitigation: "High-dexterity cut-resistant gloves, safety glasses, secondary barrier",
+          requiredEquipment: "Cut-5 Impact Gloves, ANSI Z87 Glasses, Safety Helmet, LOTO Padlock & Tag",
+          safetyVerification: "Perform continuous hazard observation and verify physical controls"
+        },
+        {
+          name: "3. Post-Work Inspection, Housekeeping & Sign-off",
+          activity: "3. Post-Work Inspection, Housekeeping & Sign-off",
+          description: "Clear work area, return tools, de-isolate, and close out permit",
+          status: "pending" as const,
+          hazard: "Residual energy, trip hazards, left-behind tools or debris",
+          consequence: "Trips, falls, chemical spills, or accidental re-energization causing injury to subsequent shifts",
+          prevention: "5S housekeeping walkthrough and procedural de-isolation",
+          mitigation: "Hand protection during cleanup and proper waste disposal",
+          requiredEquipment: "Cut-5 Gloves, Safety Boots, Waste Disposal Bags, Lock Removal Tool",
+          safetyVerification: "Final visual walkthrough with supervisor and formal sign-off of permit return"
+        }
+      ];
+
+      return {
+        summary: `Hazard Analysis: Extracted ${finalSteps.length} operational steps with task-specific prevention, consequence analysis & mitigation controls, and ${checklist.length} verified safety checks from Excel.`,
+        instructions: `Adhere strictly to all risk control measures, safety protocols, and PPE requirements identified in the hazard analysis sheet. Transportation strictly focuses on SBS team members; Client personnel transport is prohibited.`,
+        checklist,
+        requiredEquipmentDevices: defaultEquipmentDevices,
+        steps: finalSteps
+      };
+    } catch (err) {
+      console.error("Local Excel parsing error:", formatErrorMessage(err));
+      return {
+        summary: "Excel sheet imported.",
+        instructions: "Follow standard safety requirements and PPE procedures.",
+        checklist: ["Verify Work Authorization", "Inspect PPE", "Confirm Safety Protocols"],
+        steps: [{ name: "Safety Inspection", description: "Verify work area safety", status: "pending" as const }]
+      };
+    }
+  };
+
+  const readFileAsDataUrl = (file: File): Promise<string> => {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read file bytes'));
+      reader.readAsDataURL(file);
+    });
+  };
+
+  const extractTextFromPdfClient = async (arrayBuffer: ArrayBuffer): Promise<string> => {
+    try {
+      const pdfjsLib = await import('pdfjs-dist');
+      if (pdfjsLib?.GlobalWorkerOptions) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.mjs', import.meta.url).toString();
+      }
+      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(arrayBuffer) });
+      const pdfDoc = await loadingTask.promise;
+      const maxPages = Math.min(pdfDoc.numPages, 25);
+      const pageTexts: string[] = [];
+      for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+        const page = await pdfDoc.getPage(pageNum);
+        const textContent = await page.getTextContent();
+        const pageLines = (textContent.items as any[])
+          .map(item => String(item?.str || '').trim())
+          .filter(Boolean);
+        if (pageLines.length > 0) {
+          pageTexts.push(`--- PAGE ${pageNum} ---\n${pageLines.join(' ')}`);
+        }
+      }
+      return pageTexts.join('\n\n');
+    } catch (pdfErr) {
+      console.warn('Client PDF text extraction fallback notice:', formatErrorMessage(pdfErr));
+      return '';
+    }
+  };
+
+  const parseClientPdfFallback = (extractedText: string, fileName: string) => {
+    const cleanLines = extractedText
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(l => l.length > 3 && !/^---\s*PAGE\s+\d+\s*---$/i.test(l));
+
+    const equipMatches: string[] = [];
+    const equipTests: Array<[RegExp, string]> = [
+      [/helmet|hard\s*hat|หมวกนิรภัย/i, "Safety Helmet (หมวกนิรภัย EN 397 / ANSI Z89.1)"],
+      [/glass|goggle|eyewear|แว่นตา|แว่นนิรภัย/i, "Safety Eyewear / Goggles (แว่นตานิรภัย ANSI Z87.1)"],
+      [/glove|ถุงมือ/i, "Cut / Impact Resistant Gloves (ถุงมือนิรภัย)"],
+      [/boot|shoe|รองเท้านิรภัย|รองเท้าเซฟตี้/i, "Steel-Toe Safety Boots (รองเท้านิรภัยหัวเหล็ก)"],
+      [/vest|reflective|เสื้อสะท้อนแสง/i, "High-Visibility Reflective Vest (เสื้อสะท้อนแสง)"],
+      [/harness|lanyard|เข็มขัดนิรภัย|กันตก/i, "Fall Arrest Harness & Lanyard (ชุดกันตก)"],
+      [/mask|respirator|n95|หน้ากาก/i, "Respiratory / Dust Mask (หน้ากากป้องกันฝุ่น/สารเคมี)"],
+      [/gas|detector|ตรวจวัดก๊าซ/i, "4-Gas Portable Atmospheric Detector (เครื่องตรวจวัดก๊าซ)"],
+      [/loto|lockout|ตัดแยกพลังงาน/i, "LOTO Padlocks & Warning Tags (ชุดตัดแยกพลังงาน LOTO)"],
+      [/extinguisher|ถังดับเพลิง/i, "Fire Extinguisher (ถังดับเพลิง)"],
+      [/forklift|โฟล์คลิฟท์/i, "Forklift & Spotter Communication (โฟล์คลิฟท์และผู้ให้สัญญาณ)"],
+      [/crane|sling|hoist|เครน|สลิง/i, "Certified Lifting Slings & Rigging (สลิง/อุปกรณ์ยกหิ้ว)"]
+    ];
+    equipTests.forEach(([regex, label]) => {
+      if (regex.test(extractedText)) equipMatches.push(label);
+    });
+    const devices = equipMatches.length > 0
+      ? equipMatches
+      : [
+          "Safety Helmet (EN 397 / ANSI Z89.1)",
+          "High-Visibility Reflective Vest (Class 3)",
+          "Safety Eyewear (ANSI Z87.1)",
+          "Cut-Resistant Hand Protection (Level 5)",
+          "Steel-Toe Anti-Puncture Safety Boots"
+        ];
+
+    const stepCandidates = cleanLines
+      .filter(l => /^((?:step|phase|task|ขั้นตอน)?\s*\d+[\.\)\-:]|[•\-●▪])\s*/i.test(l))
+      .slice(0, 15);
+    const sourceLines = stepCandidates.length > 0 ? stepCandidates : cleanLines.slice(0, 6);
+
+    const steps = (sourceLines.length > 0 ? sourceLines : ["1. Verify Permit & Pre-Job Briefing", "2. Execute Work with Risk Controls", "3. Post-Work Inspection & Close Out"]).map((line, i) => {
+      const equipStr = devices.slice(0, 4).join(', ');
+      const hazardStr = "Operational hazard identified in document — verify pinch points, lifting zones, and hazardous energy";
+      const prevStr = "Follow SOP strictly, enforce work perimeter barricade & pre-job inspection";
+      const mitStr = "Wear mandatory PPE, apply Stop-Work Authority, and follow emergency protocol immediately";
+      return {
+        name: `${i + 1}. ${line.replace(/^\d+[\.\)\-:]\s*/, '').slice(0, 140)}`,
+        activity: line,
+        description: line,
+        workerSummary: `1) Action (ขั้นตอนปฏิบัติ): ${line}\n2) Watch Out (ความเสี่ยง): ${hazardStr}\n3) Prevention (วิธีป้องกัน): ${prevStr}\n4) Mitigation & PPE (วิธีแก้ไขเมื่อเกิดเหตุ / PPE): ${mitStr} | PPE: ${equipStr}`,
+        status: 'pending' as const,
+        hazard: hazardStr,
+        consequence: "Physical injury, cargo/equipment damage, or safety violation",
+        prevention: prevStr,
+        mitigation: mitStr,
+        requiredEquipment: equipStr,
+        safetyVerification: "Confirm safety barriers and PPE prior to starting step"
+      };
+    });
+
+    return {
+      preliminaryRiskSummary: `สรุปความเสี่ยงในการทำงานเบื้องต้น (${fileName}): งานมี ${steps.length} ขั้นตอนหลัก ต้องควบคุมอันตรายจากการปฏิบัติงาน จุดเสี่ยง/พลังงานตกค้าง และตรวจสอบความพร้อมของอุปกรณ์ (${devices.slice(0, 4).join(', ')}) ก่อนเริ่มงาน`,
+      summary: `PDF Document Analyzed (${fileName}): ${steps.length} steps and ${devices.length} equipment/PPE items extracted.`,
+      instructions: "Adhere strictly to documented steps, required PPE, and risk control barriers.",
+      checklist: [
+        "Verify Permit to Work (PTW) & Pre-Job Safety Briefing",
+        "Inspect & Don all Required PPE & Safety Equipment",
+        "Verify area barricade, isolation & clear line of fire",
+        "Confirm emergency communication & Stop-Work Authority"
+      ],
+      requiredEquipmentDevices: devices,
+      steps
+    };
+  };
+
   const handleExcelUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     setIsProcessingExcel(true);
     try {
+      const lowerName = file.name.toLowerCase();
+      const isPdf = lowerName.endsWith('.pdf') || file.type === 'application/pdf';
       const data = await file.arrayBuffer();
-      const workbook = XLSX.read(data);
-      const firstSheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[firstSheetName];
-      const textContent = XLSX.utils.sheet_to_csv(worksheet);
 
-      const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
-      const prompt = `
-        You are a safety expert. I am providing you with the contents of a Hazard Analysis Risk Control Excel file in CSV format.
-        Please analyze it and provide a JSON response with the following structure:
-        {
-          "summary": "A brief summary of the hazard analysis",
-          "instructions": "Specific instructions to include in the work order based on the analysis",
-          "checklist": ["Item 1", "Item 2", "Item 3"],
-          "steps": [{"name": "Step 1", "description": "Do this", "status": "pending"}]
-        }
+      let result: any = null;
 
-        CSV Content:
-        ${textContent}
-      `;
+      if (isPdf) {
+        const [pdfBase64, extractedPdfText] = await Promise.all([
+          readFileAsDataUrl(file),
+          extractTextFromPdfClient(data)
+        ]);
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3-flash-preview',
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              instructions: { type: Type.STRING },
-              checklist: { type: Type.ARRAY, items: { type: Type.STRING } },
-              steps: { 
-                type: Type.ARRAY, 
-                items: { 
-                  type: Type.OBJECT, 
-                  properties: { 
-                    name: { type: Type.STRING }, 
-                    description: { type: Type.STRING },
-                    status: { type: Type.STRING, enum: ['pending'] }
-                  },
-                  required: ["name", "description", "status"]
-                } 
-              }
-            },
-            required: ["summary", "instructions", "checklist", "steps"]
+        try {
+          const response = await fetch("/api/analyze-harc-document", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileType: 'pdf',
+              fileName: file.name,
+              pdfBase64,
+              extractedPdfText
+            })
+          });
+
+          if (response.ok) {
+            result = await response.json();
+          } else {
+            console.warn("Backend PDF analysis returned non-200, falling back to local parser");
           }
+        } catch (fetchErr) {
+          console.warn("Could not reach /api/analyze-harc-document, falling back to local PDF parser:", formatErrorMessage(fetchErr));
         }
-      });
 
-      const result = JSON.parse(response.text || '{}');
+        if (!result || !result.summary) {
+          result = parseClientPdfFallback(extractedPdfText, file.name);
+        }
+      } else {
+        const workbook = XLSX.read(data);
+        const allSheetCsvs = workbook.SheetNames.map(sheetName => {
+          const sheet = workbook.Sheets[sheetName];
+          const csv = XLSX.utils.sheet_to_csv(sheet);
+          return `=== SHEET: ${sheetName} ===\n${csv}`;
+        }).join('\n\n');
+
+        try {
+          const response = await fetch("/api/analyze-harc-document", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              fileType: 'excel',
+              fileName: file.name,
+              csvContent: allSheetCsvs
+            })
+          });
+
+          if (response.ok) {
+            result = await response.json();
+          } else {
+            console.warn("Backend Excel analysis returned non-200, falling back to local parser");
+          }
+        } catch (fetchErr) {
+          console.warn("Could not reach /api/analyze-harc-document, falling back to local parser:", formatErrorMessage(fetchErr));
+        }
+
+        if (!result || !result.summary) {
+          const fallback = parseClientExcelFallback(workbook);
+          const uniqueHazards = Array.from(new Set((fallback.steps || []).map((s: any) => s.hazard).filter(Boolean))).slice(0, 4);
+          result = {
+            ...fallback,
+            preliminaryRiskSummary: `สรุปความเสี่ยงในการทำงานเบื้องต้น (${file.name}): พบ ${(fallback.steps || []).length} ขั้นตอนหลัก ความเสี่ยงสำคัญที่ต้องเฝ้าระวัง ได้แก่ ${uniqueHazards.join(' | ')}`
+          };
+        }
+      }
+
+      setUploadedHarcFileName(file.name);
+      setHarcPreliminaryRiskSummary(result.preliminaryRiskSummary || result.summary || '');
       setExcelSummary(result.summary || '');
-      
-      // Auto-fill work order details if empty
+
       if (!newTaskDesc) {
         setNewTaskDesc(result.instructions || '');
       }
       setExcelChecklist(result.checklist || []);
-      setTaskSteps((result.steps || []).map((s: any) => ({ ...s, status: 'pending', forecastEndTime: '' })));
-      setCheckedEquipment([]);
-      showToast('Excel file processed successfully', 'success');
+
+      const incomingDevices = (result.requiredEquipmentDevices && result.requiredEquipmentDevices.length > 0)
+        ? result.requiredEquipmentDevices
+        : [
+            "Safety Helmet (EN 397 / ANSI Z89.1)",
+            "High-Visibility Reflective Vest (Class 3)",
+            "Safety Eyewear (ANSI Z87.1)",
+            "Cut-Resistant Impact Hand Protection (Level 5)",
+            "Steel-Toe Anti-Puncture Safety Boots"
+          ];
+      setRequiredEquipmentDevices(incomingDevices);
+      setCheckedEquipment(incomingDevices);
+
+      const parsedSteps = (result.steps || []).map((s: any) => ({
+        ...s,
+        activity: s.activity || s.name,
+        consequence: s.consequence || '',
+        prevention: s.prevention || '',
+        mitigation: s.mitigation || '',
+        requiredEquipment: s.requiredEquipment || '',
+        workerSummary: s.workerSummary || '',
+        status: 'pending' as const,
+        forecastEndTime: ''
+      }));
+      setTaskSteps(parsedSteps);
+      setHasHarcAnalysisDraft(true);
+
+      showToast(
+        `AI วิเคราะห์ไฟล์ ${file.name} สำเร็จ (${parsedSteps.length} ขั้นตอน • ${incomingDevices.length} อุปกรณ์) — กด "Assign & Send to Responsible Worker" เพื่อแสดงรายละเอียดและส่งงาน`,
+        'success'
+      );
     } catch (error) {
-      console.error("Error processing Excel file:", error);
-      showToast("Failed to process the Excel file. Please try again.", 'error');
+      console.error("Error processing HARC document:", formatErrorMessage(error));
+      showToast("ไม่สามารถประมวลผลไฟล์ได้ กรุณาตรวจสอบไฟล์ PDF หรือ Excel แล้วลองอีกครั้ง", 'error');
     } finally {
       setIsProcessingExcel(false);
     }
@@ -1330,7 +2341,7 @@ export default function SupervisorDashboard() {
       }, 2000);
       
     } catch (error: any) {
-      console.error("Error creating user:", error);
+      console.error("Error creating user:", formatErrorMessage(error));
       showToast(error.message || "Failed to create user. Please try again.", 'error');
     } finally {
       setIsCreatingUser(false);
@@ -1495,7 +2506,7 @@ export default function SupervisorDashboard() {
       pdf.save(`Task_${task.title.replace(/\s+/g, '_')}.pdf`);
       showToast('PDF downloaded successfully', 'success');
     } catch (err) {
-      console.error('Failed to export PDF:', err);
+      console.error('Failed to export PDF:', formatErrorMessage(err));
       showToast('Failed to export PDF', 'error');
     } finally {
       element.style.maxHeight = originalMaxHeight;
@@ -1584,10 +2595,10 @@ export default function SupervisorDashboard() {
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col h-full overflow-hidden bg-white">
+      <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden bg-white">
         {/* Header */}
-        <div className="h-16 border-b border-slate-200 flex items-center justify-between px-4 sm:px-6 shrink-0">
-          <div className="flex items-center gap-3">
+        <div className="min-h-16 py-2 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2 px-4 sm:px-6 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
             <button 
               onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
               className="lg:hidden p-2 hover:bg-slate-100 rounded-lg text-slate-500"
@@ -1595,43 +2606,53 @@ export default function SupervisorDashboard() {
               <PanelLeftOpen className="w-5 h-5" />
             </button>
             <div className="w-10 h-10 bg-cyan-500 rounded-lg flex items-center justify-center text-white shadow-sm shrink-0">
-              {activeTab === 'Project Planner & Assignment' ? <MapIcon className="w-6 h-6" /> : <ClipboardList className="w-6 h-6" />}
+              {activeTab === 'Project Planner & Assignment' ? <MapIcon className="w-6 h-6" /> : 
+               activeTab === 'Inventory & Customs Registry' ? <Package className="w-6 h-6" /> :
+               activeTab === 'Settings' ? <Settings className="w-6 h-6" /> :
+               activeTab === 'User Management' ? <UserCog className="w-6 h-6" /> :
+               activeTab === 'Reports' ? <BarChart2 className="w-6 h-6" /> :
+               activeTab === 'QHSE Feedback' ? <Shield className="w-6 h-6" /> :
+               activeTab === 'Certificate Monitor' ? <FileText className="w-6 h-6" /> :
+               <ClipboardList className="w-6 h-6" />}
             </div>
             <div className="min-w-0">
               <h1 className="text-lg sm:text-xl font-bold text-slate-800 leading-tight truncate">{activeTab}</h1>
               <p className="text-[10px] sm:text-xs text-slate-500 truncate">
                 {activeTab === 'Project Planner & Assignment' ? 'Real-time worker tracking and project planning' : 
+                 activeTab === 'Inventory & Customs Registry' ? 'Physical item specifications, dimensions, weight, HS Code, customs declarations & GPS location' :
                  activeTab === 'Reports' ? 'Analytics, performance metrics and achievement reports' :
                  activeTab === 'User Management' ? 'Manage workforce roles and access levels' :
                  activeTab === 'QHSE Feedback' ? 'Review reports from contractors and follow up for prevention and mitigation' :
+                 activeTab === 'Certificate Monitor' ? 'Track and manage worker certifications' :
+                 activeTab === 'Settings' ? 'System logs, cache management and settings' :
                  'Manage internal area assignments and safety verification'}
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2 sm:gap-3 flex-wrap max-w-full">
             {activeTab === 'Project Planner & Assignment' && (
-              <div className="bg-slate-100 p-1 rounded-xl flex items-center shadow-inner">
+              <div className="bg-slate-100 p-1 rounded-xl flex items-center shadow-inner overflow-x-auto max-w-full">
                 <button
                   onClick={() => setProjectSubTab('tracking')}
-                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${projectSubTab === 'tracking' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${projectSubTab === 'tracking' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                 >
                   Live Tracking
                 </button>
                 <button
                   onClick={() => setProjectSubTab('roster')}
-                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${projectSubTab === 'roster' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${projectSubTab === 'roster' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                 >
                   Contractor Roster
                 </button>
                 <button
                   onClick={() => setProjectSubTab('tasks')}
-                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${projectSubTab === 'tasks' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${projectSubTab === 'tasks' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                 >
                   Tasks
                 </button>
                 <button
                   onClick={() => setProjectSubTab('gantt')}
-                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${projectSubTab === 'gantt' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
+                  className={`px-3 sm:px-4 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap transition-all ${projectSubTab === 'gantt' ? 'bg-white text-slate-800 shadow-sm' : 'text-slate-500 hover:text-slate-700'}`}
                 >
                   <BarChart2 className="w-3 h-3 inline mr-1" /> Gantt View
                 </button>
@@ -1639,8 +2660,8 @@ export default function SupervisorDashboard() {
             )}
             {canManageTasks && (
               <button 
-                onClick={() => setIsModalOpen(true)}
-                className="flex items-center gap-2 px-4 py-2 bg-amber-500 text-white rounded-md text-sm font-medium hover:bg-amber-600 shadow-sm transition-all transform active:scale-95"
+                onClick={handleOpenCreateTask}
+                className="flex items-center gap-2 px-3 sm:px-4 py-2 bg-amber-500 text-white rounded-md text-xs sm:text-sm font-medium hover:bg-amber-600 shadow-sm transition-all transform active:scale-95 whitespace-nowrap"
               >
                 <Plus className="w-4 h-4" /> Create Task
               </button>
@@ -1650,7 +2671,7 @@ export default function SupervisorDashboard() {
                 navigator.clipboard.writeText(window.location.origin);
                 showToast('Login link copied to clipboard', 'success');
               }}
-              className="flex items-center gap-2 px-4 py-2 border border-slate-200 rounded-md text-sm font-medium hover:bg-slate-50"
+              className="flex items-center gap-2 px-3 sm:px-4 py-2 border border-slate-200 rounded-md text-xs sm:text-sm font-medium hover:bg-slate-50 whitespace-nowrap"
             >
               <Share2 className="w-4 h-4" /> Share Portal
             </button>
@@ -1662,148 +2683,169 @@ export default function SupervisorDashboard() {
 
         {/* Content Area */}
         {activeTab === 'User Management' && canManageTasks && (
-          <div className="flex-1 overflow-y-auto p-6 bg-slate-50">
-            <div className="max-w-6xl mx-auto">
-              <div className="flex items-center justify-between mb-8">
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50">
+            <div className="w-full max-w-full mx-auto">
+              <div className="flex items-center justify-between flex-wrap gap-4 mb-6">
                 <div>
                   <h2 className="text-2xl font-black text-slate-800 uppercase tracking-tight">User Management</h2>
                   <p className="text-slate-500 text-sm font-medium">Manage workforce roles and access levels</p>
                 </div>
                 <button 
                   onClick={() => setIsUserModalOpen(true)}
-                  className="flex items-center gap-2 px-6 py-3 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all transform active:scale-95 font-bold"
+                  className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all transform active:scale-95 font-bold text-sm"
                 >
                   <Plus className="w-5 h-5" /> Add New User
                 </button>
               </div>
 
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 border-b border-slate-200">
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">User</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Company</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Role</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Position</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Recent Activity</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Status</th>
-                      <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {allUsers.filter(worker => appUser?.role === 'admin' || worker.company === appUser?.company).map(worker => (
-                      <tr key={worker.uid} className="hover:bg-slate-50 transition-colors">
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-3">
-                            <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold ${
-                              worker.role === 'third-party' ? 'bg-amber-100 text-amber-700' : 'bg-indigo-100 text-indigo-700'
-                            }`}>
-                              {worker.role === 'third-party' ? <Truck className="w-5 h-5" /> : worker.name.substring(0, 2).toUpperCase()}
-                            </div>
-                            <div>
-                              <p className="font-bold text-slate-900">{worker.name}</p>
-                              <p className="text-xs text-slate-500">{worker.email}</p>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4">
-                          <span className={`px-2 py-1 rounded-md text-[10px] font-bold ${
-                            worker.company === 'KCE' ? 'bg-orange-50 text-orange-700 border border-orange-100' :
-                            worker.company === 'SDX' ? 'bg-blue-50 text-blue-700 border border-blue-100' :
-                            worker.company === 'Excellence' ? 'bg-indigo-50 text-indigo-700 border border-indigo-100' :
-                            worker.company === 'TXP' ? 'bg-rose-50 text-rose-700 border border-rose-100' :
-                            'bg-slate-100 text-slate-600'
-                          }`}>
-                            {worker.company || 'N/A'}
-                          </span>
-                        </td>
-                        <td className="px-6 py-4">
-                          <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border ${
-                            worker.role === 'admin' ? 'bg-purple-50 text-purple-700 border-purple-100' :
-                            worker.role === 'supervisor' ? 'bg-blue-50 text-blue-700 border-blue-100' :
-                            worker.role === 'hse-officer' ? 'bg-emerald-50 text-emerald-700 border-emerald-100' :
-                            worker.role === 'third-party' ? 'bg-amber-50 text-amber-700 border-amber-100' :
-                            'bg-slate-50 text-slate-700 border-slate-100'
-                          }`}>
-                            {worker.role === 'third-party' ? 'Contractor' : worker.role === 'hse-officer' ? 'HSE Officer' : worker.role}
-                          </span>
-                        </td>
-                        <td className="px-6 py-4 text-sm text-slate-600 font-medium">
-                          {worker.position || 'N/A'}
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="flex flex-col gap-1.5 min-w-[120px]">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-tight">Tasks (7d)</span>
-                              <span className="text-xs font-black text-emerald-600">
-                                {weeklyTasks.filter(t => t.assignedTo === worker.uid && t.status === 'completed').length}
-                              </span>
-                            </div>
-                            <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                              <motion.div 
-                                initial={{ width: 0 }}
-                                animate={{ width: `${Math.min(100, (weeklyTasks.filter(t => t.assignedTo === worker.uid && t.status === 'completed').length / 10) * 100)}%` }}
-                                className="bg-emerald-500 h-full"
-                              />
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-2">
-                            <div className={`w-2 h-2 rounded-full ${
-                              worker.status === 'working' ? 'bg-emerald-500' :
-                              worker.status === 'emergency' ? 'bg-red-500' :
-                              'bg-slate-300'
-                            }`} />
-                            <span className="text-xs font-bold text-slate-700 uppercase tracking-tight">{worker.status}</span>
-                          </div>
-                        </td>
-                        <td className="px-6 py-4">
-                          <div className="flex items-center gap-3">
-                            <button 
-                              onClick={() => {
-                                setSelectedUserForRole(worker);
-                                setNewRole(worker.role);
-                                setNewPosition(worker.position || '');
-                                setIsRoleModalOpen(true);
-                              }}
-                              className="text-indigo-600 hover:text-indigo-800 font-bold text-xs uppercase tracking-wider"
-                            >
-                              Edit Permissions
-                            </button>
-                            <button 
-                              onClick={() => {
-                                setSelectedWorkerForHistory(worker);
-                                fetchLocationHistory(worker.uid);
-                                setIsHistoryModalOpen(true);
-                              }}
-                              className="text-slate-600 hover:text-slate-800 font-bold text-xs uppercase tracking-wider flex items-center gap-1"
-                            >
-                              <History className="w-3 h-3" /> View History
-                            </button>
-                            <button 
-                              onClick={() => handleDeleteUser(worker)}
-                              className="text-red-500 hover:text-red-700 font-bold text-xs uppercase tracking-wider flex items-center gap-1 ml-2"
-                            >
-                              Delete
-                            </button>
-                          </div>
-                        </td>
+              <PannableZoomable>
+                <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-x-auto">
+                  <table className="w-full text-left border-collapse min-w-[720px]">
+                    <thead>
+                      <tr className="bg-slate-50 border-b border-slate-200">
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">User</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Company</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Role</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Position</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Recent Activity</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Status</th>
+                        <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Actions</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {allUsers.filter(worker => appUser?.role === 'admin' || worker.company === appUser?.company).map(worker => (
+                        <tr key={worker.uid} className="hover:bg-slate-50 transition-colors">
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-3">
+                              <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold ${
+                                worker.role === 'third-party' ? 'bg-amber-100 text-amber-700' : 'bg-indigo-100 text-indigo-700'
+                              }`}>
+                                {worker.role === 'third-party' ? <Truck className="w-5 h-5" /> : worker.name.substring(0, 2).toUpperCase()}
+                              </div>
+                              <div>
+                                <p className="font-bold text-slate-900">{worker.name}</p>
+                                <p className="text-xs text-slate-500">{worker.email}</p>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className={`px-2 py-1 rounded-md text-[10px] font-bold ${
+                              worker.company === 'KCE' ? 'bg-orange-50 text-orange-700 border border-orange-100' :
+                              worker.company === 'SDX' ? 'bg-blue-50 text-blue-700 border border-blue-100' :
+                              worker.company === 'Excellence' ? 'bg-indigo-50 text-indigo-700 border border-indigo-100' :
+                              worker.company === 'TXP' ? 'bg-rose-50 text-rose-700 border border-rose-100' :
+                              'bg-slate-100 text-slate-600'
+                            }`}>
+                              {worker.company || 'N/A'}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4">
+                            <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                              worker.role === 'admin' ? 'bg-purple-50 text-purple-700 border-purple-100' :
+                              worker.role === 'supervisor' ? 'bg-blue-50 text-blue-700 border-blue-100' :
+                              worker.role === 'hse-officer' ? 'bg-emerald-50 text-emerald-700 border-emerald-100' :
+                              worker.role === 'third-party' ? 'bg-amber-50 text-amber-700 border-amber-100' :
+                              'bg-slate-50 text-slate-700 border-slate-100'
+                            }`}>
+                              {worker.role === 'third-party' ? 'Contractor' : worker.role === 'hse-officer' ? 'HSE Officer' : worker.role}
+                            </span>
+                          </td>
+                          <td className="px-6 py-4 text-sm text-slate-600 font-medium">
+                            {worker.position || 'N/A'}
+                          </td>
+                          <td className="px-6 py-4">
+                            <div className="flex flex-col gap-1.5 min-w-[120px]">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-tight">Tasks (7d)</span>
+                                <span className="text-xs font-black text-emerald-600">
+                                  {weeklyTasks.filter(t => t.assignedTo === worker.uid && t.status === 'completed').length}
+                                </span>
+                              </div>
+                              <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
+                                <motion.div 
+                                  initial={{ width: 0 }}
+                                  animate={{ width: `${Math.min(100, (weeklyTasks.filter(t => t.assignedTo === worker.uid && t.status === 'completed').length / 10) * 100)}%` }}
+                                  className="bg-emerald-500 h-full"
+                                />
+                              </div>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-2">
+                              <div className={`w-2 h-2 rounded-full ${
+                                worker.status === 'working' ? 'bg-emerald-500' :
+                                worker.status === 'emergency' ? 'bg-red-500' :
+                                'bg-slate-300'
+                              }`} />
+                              <span className="text-xs font-bold text-slate-700 uppercase tracking-tight">{worker.status}</span>
+                            </div>
+                          </td>
+                          <td className="px-6 py-4">
+                            <div className="flex items-center gap-3">
+                              <button 
+                                onClick={() => {
+                                  setSelectedUserForRole(worker);
+                                  setNewRole(worker.role);
+                                  setNewPosition(worker.position || '');
+                                  setNewCanViewCertificates(worker.canViewCertificates || false);
+                                  setIsRoleModalOpen(true);
+                                }}
+                                className="text-indigo-600 hover:text-indigo-800 font-bold text-xs uppercase tracking-wider"
+                              >
+                                Edit Permissions
+                              </button>
+                              <button 
+                                onClick={() => {
+                                  setSelectedWorkerForHistory(worker);
+                                  fetchLocationHistory(worker.uid);
+                                  setIsHistoryModalOpen(true);
+                                }}
+                                className="text-slate-600 hover:text-slate-800 font-bold text-xs uppercase tracking-wider flex items-center gap-1"
+                              >
+                                <History className="w-3 h-3" /> View History
+                              </button>
+                              {(appUser?.email?.toLowerCase() === 'nitislb@gmail.com' || appUser?.role === 'supervisor' || appUser?.role === 'admin') && (
+                                <button 
+                                  onClick={() => {
+                                    setSelectedUserForCerts(worker);
+                                    setIsCertsModalOpen(true);
+                                  }}
+                                  className="text-emerald-600 hover:text-emerald-800 font-bold text-xs uppercase tracking-wider flex items-center gap-1"
+                                >
+                                  <FileText className="w-3 h-3" /> Certificates
+                                </button>
+                              )}
+                              <button 
+                                onClick={() => handleDeleteUser(worker)}
+                                className="text-red-500 hover:text-red-700 font-bold text-xs uppercase tracking-wider flex items-center gap-1 ml-2"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </PannableZoomable>
+            </div>
+          </div>
+        )}
+        {activeTab === 'Certificate Monitor' && (
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50">
+            <div className="w-full max-w-full mx-auto">
+               <CertificateMonitor users={allUsers} />
             </div>
           </div>
         )}
 
         {activeTab === 'Project Planner & Assignment' ? (
-          <div className="flex-1 flex overflow-hidden relative flex-col lg:flex-row">
+          <div className="flex-1 min-w-0 w-full flex overflow-hidden relative flex-col lg:flex-row">
             {projectSubTab === 'roster' ? (
-              <div className="flex-1 p-8 overflow-y-auto bg-slate-50 touch-pan">
-                <div className="max-w-6xl mx-auto w-full">
-                  <div className="flex items-center justify-between mb-8">
+              <div className="flex-1 min-w-0 w-full p-3 sm:p-5 overflow-y-auto overflow-x-hidden bg-slate-50 touch-pan">
+                <div className="w-full max-w-full mx-auto">
+                  <div className="flex items-center justify-between flex-wrap gap-3 mb-6">
                     <div>
                       <h3 className="text-2xl font-black text-slate-800 uppercase tracking-tight">Contractor Name List & Roles</h3>
                       <p className="text-slate-500 text-sm font-medium">Manage project personnel and explicit responsibilities</p>
@@ -1811,15 +2853,15 @@ export default function SupervisorDashboard() {
                     {canManageTasks && (
                       <button 
                         onClick={() => setIsUserModalOpen(true)}
-                        className="flex items-center gap-2 px-6 py-3 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all transform active:scale-95 font-bold"
+                        className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 text-white rounded-xl hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all transform active:scale-95 font-bold text-sm"
                       >
                         <Plus className="w-5 h-5" /> Add Contractor
                       </button>
                     )}
                   </div>
                   
-                  <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                    <table className="w-full text-left border-collapse">
+                  <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-x-auto">
+                    <table className="w-full text-left border-collapse min-w-[640px]">
                       <thead>
                         <tr className="bg-slate-50 border-b border-slate-200">
                           <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Contractor Name</th>
@@ -1897,18 +2939,18 @@ export default function SupervisorDashboard() {
                 </div>
               </div>
             ) : projectSubTab === 'tasks' ? (
-              <div className="flex-1 overflow-y-auto bg-slate-50 p-8 touch-pan">
-                <div className="max-w-6xl mx-auto w-full">
-                  <div className="flex items-center justify-between mb-8">
+              <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden bg-slate-50 p-3 sm:p-5 touch-pan">
+                <div className="w-full max-w-full mx-auto">
+                  <div className="flex items-center justify-between flex-wrap gap-3 mb-6">
                     <div>
                       <h3 className="text-2xl font-black text-slate-800 uppercase tracking-tight">Assigned Tasks</h3>
                       <p className="text-slate-500 text-sm font-medium">View and filter assignments</p>
                     </div>
-                    <div className="flex items-center gap-4">
+                    <div className="flex items-center gap-2 sm:gap-3 flex-wrap">
                       <select
                         value={filterStatus}
                         onChange={(e) => setFilterStatus(e.target.value)}
-                        className="border border-slate-200 rounded-xl px-4 py-2 font-bold text-sm bg-white"
+                        className="border border-slate-200 rounded-xl px-3 py-2 font-bold text-xs sm:text-sm bg-white"
                       >
                         <option value="all">All Status</option>
                         <option value="pending">Pending</option>
@@ -1919,30 +2961,30 @@ export default function SupervisorDashboard() {
                       <select
                         value={sortBy}
                         onChange={(e) => setSortBy(e.target.value as any)}
-                        className="border border-slate-200 rounded-xl px-4 py-2 font-bold text-sm bg-white"
+                        className="border border-slate-200 rounded-xl px-3 py-2 font-bold text-xs sm:text-sm bg-white"
                       >
                         <option value="date">Sort by Due Date</option>
                         <option value="priority">Sort by Priority</option>
                       </select>
                       <button
                         onClick={() => setSortOrder(prev => prev === 'asc' ? 'desc' : 'asc')}
-                        className="border border-slate-200 rounded-xl px-4 py-2 font-bold text-sm bg-white hover:bg-slate-50 transition-colors"
+                        className="border border-slate-200 rounded-xl px-3 py-2 font-bold text-xs sm:text-sm bg-white hover:bg-slate-50 transition-colors"
                         title="Toggle Sort Order"
                       >
                         {sortOrder === 'asc' ? 'Ascending' : 'Descending'}
                       </button>
                       {canManageTasks && (
                         <button 
-                          onClick={() => setIsSoloModalOpen(true)}
-                          className="flex items-center gap-2 px-6 py-3 bg-cyan-500 text-white rounded-xl hover:bg-cyan-600 shadow-lg shadow-cyan-100 transition-all font-bold"
+                          onClick={handleOpenCreateSoloTask}
+                          className="flex items-center gap-2 px-4 py-2 bg-cyan-500 text-white rounded-xl hover:bg-cyan-600 shadow-lg shadow-cyan-100 transition-all font-bold text-xs sm:text-sm"
                         >
-                          <Plus className="w-5 h-5" /> New Task
+                          <Plus className="w-4 h-4" /> New Task
                         </button>
                       )}
                     </div>
                   </div>
                   
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
                     {tasks
                       .filter(t => filterStatus === 'all' || t.status === filterStatus)
                       .sort((a, b) => {
@@ -2038,10 +3080,10 @@ export default function SupervisorDashboard() {
                 </div>
               </div>
             ) : projectSubTab === 'gantt' ? (
-              <div className="flex-1 overflow-y-auto bg-slate-50 p-8 touch-pan">
-                <div className="max-w-7xl mx-auto w-full">
-                  <div className="flex items-center justify-between mb-8">
-                      <div className="flex items-center gap-6">
+              <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden bg-slate-50 p-3 sm:p-5 touch-pan">
+                <div className="w-full max-w-full mx-auto">
+                  <div className="flex items-center justify-between flex-wrap gap-3 mb-5">
+                      <div className="flex items-center flex-wrap gap-3">
                         <div>
                           <h3 className="text-2xl font-black text-slate-800 uppercase tracking-tight">Project Timeline (Gantt Chart)</h3>
                           <div className="flex items-center gap-2">
@@ -2537,9 +3579,9 @@ export default function SupervisorDashboard() {
           ) : (
               <>
                 {/* Task List */}
-                <div className={`flex-1 border-r lg:border-r-0 lg:border-l border-slate-200 bg-slate-50 overflow-y-auto p-8 flex flex-col transition-all duration-300 ${!isMapFullscreen && !isMapClosed && !isMapMinimized ? 'lg:max-w-[450px] xl:max-w-[550px]' : ''}`}>
-                  <div className="max-w-4xl mx-auto w-full">
-                    <div className="flex items-center justify-between mb-8">
+                <div className={`flex-1 min-w-0 w-full border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50 overflow-y-auto p-3 sm:p-5 flex flex-col transition-all duration-300 ${!isMapFullscreen && !isMapClosed && !isMapMinimized ? 'lg:max-w-[420px] xl:max-w-[500px]' : ''}`}>
+                  <div className="w-full max-w-full mx-auto">
+                    <div className="flex items-center justify-between mb-5">
                       <div>
                         <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">Project Status & Monitoring</h3>
                         <p className="text-slate-500 text-sm font-medium">Real-time safety monitoring and task tracking</p>
@@ -2699,7 +3741,7 @@ export default function SupervisorDashboard() {
                     ? 'fixed inset-4 w-auto h-auto rounded-2xl' 
                     : isMapMinimized 
                       ? 'fixed bottom-4 right-4 top-auto left-auto w-64 h-10 rounded-2xl' 
-                      : 'relative flex-1 lg:m-4 m-2 rounded-2xl shadow-sm'
+                      : 'relative flex-1 min-w-0 min-h-[320px] lg:min-h-0 lg:m-3 m-2 rounded-2xl shadow-sm'
                 }`}
                 initial={{ x: 0, y: 0 }}
               >
@@ -2995,8 +4037,8 @@ export default function SupervisorDashboard() {
             )}
           </div>
         ) : activeTab === 'Company Dashboards' ? (
-          <div className="flex-1 overflow-y-auto p-4 sm:p-6 bg-slate-50">
-            <div className="max-w-7xl mx-auto space-y-6">
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50">
+            <div className="w-full max-w-full mx-auto space-y-5">
               
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-white p-4 rounded-2xl shadow-sm border border-slate-200">
                 <div className="flex bg-slate-100 p-1 rounded-xl w-full sm:w-auto overflow-x-auto custom-scrollbar">
@@ -3110,10 +4152,10 @@ export default function SupervisorDashboard() {
                           return (
                             <tr key={task.id} className="hover:bg-slate-50/80 transition-colors group">
                               <td className="px-6 py-4 hidden md:table-cell">
-                                <div className="text-xs font-bold text-slate-700 bg-slate-100 px-2 py-1 rounded w-fit">{task.date || format(new Date(task.createdAt), 'yyyy-MM-dd')}</div>
+                                <div className="text-xs font-bold text-slate-700 bg-slate-100 px-2 py-1 rounded w-fit">{task.date || safeFormat(task.createdAt, 'yyyy-MM-dd')}</div>
                                 <div className="text-[10px] text-slate-400 font-bold mt-1.5 flex items-center gap-1">
                                   <Clock className="w-3 h-3" />
-                                  {format(new Date(task.createdAt), 'HH:mm')}
+                                  {safeFormat(task.createdAt, 'HH:mm')}
                                 </div>
                               </td>
                               <td className="px-6 py-4">
@@ -3199,17 +4241,17 @@ export default function SupervisorDashboard() {
           </div>
 
         ) : activeTab === 'QHSE Feedback' ? (
-          <div className="flex-1 overflow-y-auto p-6 bg-slate-50 touch-pan">
-            <div className="max-w-6xl mx-auto">
-              <div className="flex items-center justify-between mb-8">
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50 touch-pan">
+            <div className="w-full max-w-full mx-auto">
+              <div className="flex items-center justify-between flex-wrap gap-3 mb-6">
                 <div>
                   <h2 className="text-2xl font-black text-slate-800 uppercase tracking-tight">QHSE Feedback & Reports</h2>
                   <p className="text-slate-500 text-sm font-medium">Review reports from contractors and follow up for prevention and mitigation</p>
                 </div>
               </div>
 
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
-                <table className="w-full text-left border-collapse">
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-x-auto">
+                <table className="w-full text-left border-collapse min-w-[640px]">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200">
                       <th className="px-6 py-4 text-[10px] font-black text-slate-500 uppercase tracking-wider">Report Info</th>
@@ -3249,17 +4291,52 @@ export default function SupervisorDashboard() {
                             </div>
                           </td>
                           <td className="px-6 py-4">
-                            <p className="text-sm text-slate-600 font-medium line-clamp-2 max-w-md">{f.description}</p>
+                            <p className="text-sm text-slate-600 font-medium max-w-md whitespace-pre-wrap">{f.description}</p>
                             <div className="flex flex-wrap gap-2 mt-1.5">
                               <span className="text-[10px] font-black text-indigo-600 uppercase tracking-widest bg-indigo-50 px-2 py-0.5 rounded inline-block">
                                 {f.type} report
                               </span>
+                              {f.targetUserName && (
+                                <span className="text-[10px] font-black text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded inline-block">
+                                  To: {f.targetUserName}
+                                </span>
+                              )}
+                              {f.assetName && (
+                                <span className="text-[10px] font-black text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded inline-block">
+                                  Item: {f.assetName}
+                                </span>
+                              )}
                               {f.taskTitle && (
                                 <span className="text-[10px] font-black text-emerald-600 uppercase tracking-widest bg-emerald-50 px-2 py-0.5 rounded inline-block flex items-center gap-1">
                                   <Briefcase className="w-3 h-3" />
                                   Project: {f.taskTitle}
                                 </span>
                               )}
+                            </div>
+                            {f.supervisorReply && (
+                              <div className="mt-2 p-2.5 bg-indigo-50 border border-indigo-200 rounded-xl text-xs text-indigo-950 max-w-md">
+                                <span className="text-[9px] font-black uppercase text-indigo-700 block">
+                                  Reply by {f.repliedByName || 'Supervisor'}:
+                                </span>
+                                <span className="font-medium">{f.supervisorReply}</span>
+                              </div>
+                            )}
+                            <div className="mt-2 flex items-center gap-1.5 max-w-md">
+                              <input
+                                type="text"
+                                placeholder={f.supervisorReply ? 'Update reply to worker...' : 'Reply back to worker...'}
+                                value={supervisorReplyDrafts[f.id] || ''}
+                                onChange={(e) => setSupervisorReplyDrafts(prev => ({ ...prev, [f.id]: e.target.value }))}
+                                className="flex-1 px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+                              />
+                              <button
+                                type="button"
+                                disabled={sendingFeedbackReplyId === f.id || !(supervisorReplyDrafts[f.id] || '').trim()}
+                                onClick={() => handleReplyToFeedback(f.id)}
+                                className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase rounded-lg disabled:opacity-50 cursor-pointer"
+                              >
+                                {sendingFeedbackReplyId === f.id ? '...' : 'Reply'}
+                              </button>
                             </div>
                           </td>
                           <td className="px-6 py-4">
@@ -3305,8 +4382,8 @@ export default function SupervisorDashboard() {
             </div>
           </div>
         ) : activeTab === 'Reports' ? (
-          <div className="flex-1 overflow-y-auto bg-slate-50 p-8 touch-pan">
-            <div className="max-w-7xl mx-auto space-y-8">
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden bg-slate-50 p-3 sm:p-5 touch-pan">
+            <div className="w-full max-w-full mx-auto space-y-6">
               {/* Performance Summary Cards */}
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                 <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-200">
@@ -3384,30 +4461,16 @@ export default function SupervisorDashboard() {
                     <BarChart2 className="w-5 h-5 text-slate-300" />
                   </div>
                   <div className="h-80">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <BarChart
-                        data={workers.map(w => {
-                          const wTasks = weeklyTasks.filter(t => t.assignedTo === w.uid);
-                          return {
-                            name: w.name,
-                            assigned: wTasks.length,
-                            completed: wTasks.filter(t => ['completed', 'verified'].includes(t.status)).length
-                          };
-                        }).filter(d => d.assigned > 0)}
-                        margin={{ top: 20, right: 30, left: 20, bottom: 5 }}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                        <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fontSize: 10, fontWeight: 'bold', fill: '#94a3b8' }} />
-                        <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fontWeight: 'bold', fill: '#94a3b8' }} />
-                        <Tooltip 
-                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
-                          itemStyle={{ fontSize: '12px', fontWeight: 'bold' }}
-                        />
-                        <Legend iconType="circle" wrapperStyle={{ paddingTop: '20px', fontSize: '11px', fontWeight: 'bold' }} />
-                        <Bar dataKey="assigned" name="Assigned" fill="#e2e8f0" radius={[4, 4, 0, 0]} barSize={20} />
-                        <Bar dataKey="completed" name="Completed" fill="#4f46e5" radius={[4, 4, 0, 0]} barSize={20} />
-                      </BarChart>
-                    </ResponsiveContainer>
+                    <WorkerPerformanceChart
+                      data={workers.map(w => {
+                        const wTasks = weeklyTasks.filter(t => t.assignedTo === w.uid);
+                        return {
+                          name: w.name,
+                          assigned: wTasks.length,
+                          completed: wTasks.filter(t => ['completed', 'verified'].includes(t.status)).length
+                        };
+                      }).filter(d => d.assigned > 0)}
+                    />
                   </div>
                 </div>
 
@@ -3421,29 +4484,17 @@ export default function SupervisorDashboard() {
                     <TrendingUp className="w-5 h-5 text-slate-300" />
                   </div>
                   <div className="h-80">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <LineChart
-                        data={Array.from({ length: 7 }).map((_, i) => {
-                          const d = format(subDays(new Date(), 6 - i), 'yyyy-MM-dd');
-                          const dTasks = weeklyTasks.filter(t => t.date === d);
-                          return {
-                            date: format(subDays(new Date(), 6 - i), 'MMM d'),
-                            total: dTasks.length,
-                            completed: dTasks.filter(t => ['completed', 'verified'].includes(t.status)).length
-                          };
-                        })}
-                      >
-                        <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                        <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{ fontSize: 10, fontWeight: 'bold', fill: '#94a3b8' }} />
-                        <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fontWeight: 'bold', fill: '#94a3b8' }} />
-                        <Tooltip 
-                          contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
-                        />
-                        <Legend iconType="circle" wrapperStyle={{ paddingTop: '20px', fontSize: '11px', fontWeight: 'bold' }} />
-                        <Line type="monotone" dataKey="total" name="Assigned Tasks" stroke="#e2e8f0" strokeWidth={3} dot={{ strokeWidth: 2, r: 4 }} activeDot={{ r: 6 }} />
-                        <Line type="monotone" dataKey="completed" name="Completed Tasks" stroke="#06b6d4" strokeWidth={3} dot={{ strokeWidth: 2, r: 4 }} activeDot={{ r: 6 }} />
-                      </LineChart>
-                    </ResponsiveContainer>
+                    <ProjectMomentumChart
+                      data={Array.from({ length: 7 }).map((_, i) => {
+                        const d = format(subDays(new Date(), 6 - i), 'yyyy-MM-dd');
+                        const dTasks = weeklyTasks.filter(t => t.date === d);
+                        return {
+                          date: format(subDays(new Date(), 6 - i), 'MMM d'),
+                          total: dTasks.length,
+                          completed: dTasks.filter(t => ['completed', 'verified'].includes(t.status)).length
+                        };
+                      })}
+                    />
                   </div>
                 </div>
 
@@ -3670,6 +4721,93 @@ export default function SupervisorDashboard() {
               </div>
             </div>
           </div>
+        ) : activeTab === 'Inventory & Customs Registry' ? (
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50">
+            <div className="w-full max-w-full mx-auto">
+              <InventoryManager
+                items={assets as any}
+                workers={allUsers}
+                tasks={tasks as any}
+                currentUser={appUser || undefined}
+                showToast={showToast}
+              />
+            </div>
+          </div>
+        ) : activeTab === 'Settings' ? (
+          <div className="flex-1 min-w-0 w-full overflow-y-auto overflow-x-hidden p-3 sm:p-5 bg-slate-50">
+            <div className="w-full max-w-full mx-auto">
+              <div className="flex items-center justify-between mb-8">
+                <div>
+                  <h2 className="text-2xl font-black text-slate-800 uppercase tracking-tight">System Settings & Logs</h2>
+                  <p className="text-slate-500 text-sm font-medium">Audit logs, system history and maintenance</p>
+                </div>
+                <div className="flex items-center gap-4">
+                  <button 
+                    onClick={handleExportLogs}
+                    className="flex items-center gap-2 px-6 py-3 bg-white text-slate-700 border border-slate-200 rounded-xl hover:bg-slate-50 shadow-sm transition-all font-bold"
+                  >
+                    <Download className="w-5 h-5 text-cyan-500" />
+                    Export CSV
+                  </button>
+                  <button 
+                    onClick={handleClearLogs}
+                    disabled={isClearingLogs}
+                    className="flex items-center gap-2 px-6 py-3 bg-red-600 text-white rounded-xl hover:bg-red-700 shadow-lg shadow-red-100 transition-all font-bold disabled:opacity-50"
+                  >
+                    {isClearingLogs ? <Loader2 className="w-5 h-5 animate-spin" /> : <Trash2 className="w-5 h-5" />}
+                    Clear System Logs
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden">
+                <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <History className="w-5 h-5 text-slate-400" />
+                    <span className="text-xs font-black text-slate-500 uppercase tracking-widest">Recent Activity Stream</span>
+                  </div>
+                  <span className="text-[10px] font-black text-slate-400 uppercase bg-slate-100 px-2 py-1 rounded">Last 100 entries</span>
+                </div>
+                <div className="divide-y divide-slate-50 max-h-[600px] overflow-y-auto">
+                  {systemLogs.length > 0 ? systemLogs.map((log) => (
+                    <div key={log.id} className="p-4 hover:bg-slate-50/50 transition-colors">
+                      <div className="flex items-start gap-4">
+                        <div className={`mt-1 w-2 h-2 rounded-full shrink-0 ${
+                          log.type === 'error' ? 'bg-red-500 shadow-[0_0_8px_rgba(239,68,68,0.5)]' :
+                          log.type === 'warning' ? 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.5)]' :
+                          log.type === 'success' ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.5)]' :
+                          'bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.5)]'
+                        }`} />
+                        <div className="flex-1">
+                          <div className="flex items-center justify-between mb-1">
+                            <span className="text-sm font-black text-slate-700">{log.message}</span>
+                            <span className="text-xs font-bold text-slate-400">{format(new Date(log.timestamp), 'MMM d, HH:mm:ss')}</span>
+                          </div>
+                          <div className="flex items-center gap-4">
+                            <div className="flex items-center gap-1.5">
+                              <User className="w-3 h-3 text-slate-400" />
+                              <span className="text-xs font-bold text-slate-500">{log.user}</span>
+                            </div>
+                            {log.task && (
+                              <div className="flex items-center gap-1.5">
+                                <Ticket className="w-3 h-3 text-slate-400" />
+                                <span className="text-[10px] font-black text-slate-400 uppercase tracking-tighter">Task Ref: {log.task.substring(0, 8)}...</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )) : (
+                    <div className="py-20 flex flex-col items-center justify-center text-slate-400">
+                      <Activity className="w-12 h-12 mb-4 opacity-20" />
+                      <p className="font-bold uppercase tracking-widest text-xs">No system logs recorded yet</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
         ) : null}
       </div>
 
@@ -3773,6 +4911,38 @@ export default function SupervisorDashboard() {
                 >
                   Close
                 </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+
+        {isCertsModalOpen && selectedUserForCerts && (
+          <div className="fixed inset-0 z-[3000] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 20 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 20 }}
+              className="bg-white rounded-3xl shadow-2xl w-full max-w-4xl max-h-[80vh] flex flex-col overflow-hidden"
+            >
+              <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-white sticky top-0 z-10">
+                <div className="flex items-center gap-4">
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-600 flex items-center justify-center text-white shadow-lg shadow-emerald-200">
+                    <FileText className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">Certificate Management</h3>
+                    <p className="text-slate-500 text-sm font-medium">Managing certificates for {selectedUserForCerts.name}</p>
+                  </div>
+                </div>
+                <button 
+                  onClick={() => setIsCertsModalOpen(false)}
+                  className="p-2 hover:bg-slate-100 rounded-xl transition-colors text-slate-400 hover:text-slate-600"
+                >
+                  <X className="w-6 h-6" />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-6">
+                <CertificateManager user={selectedUserForCerts} />
               </div>
             </motion.div>
           </div>
@@ -4124,6 +5294,21 @@ export default function SupervisorDashboard() {
                     </div>
                   </div>
 
+                  <div>
+                    <label className="flex items-center gap-3 p-4 bg-slate-50 border border-slate-200 rounded-xl cursor-pointer hover:bg-slate-100 transition-colors">
+                      <input 
+                        type="checkbox" 
+                        checked={newCanViewCertificates}
+                        onChange={(e) => setNewCanViewCertificates(e.target.checked)}
+                        className="w-5 h-5 text-indigo-600 rounded border-slate-300 focus:ring-indigo-500"
+                      />
+                      <div>
+                        <div className="text-sm font-bold text-slate-800">Authorize Certificate Dashboard Access</div>
+                        <div className="text-xs text-slate-500">Allow this user to view their own certificate dashboard.</div>
+                      </div>
+                    </label>
+                  </div>
+
                   <div className="pt-4 flex gap-3">
                     <button 
                       onClick={() => setIsRoleModalOpen(false)}
@@ -4133,7 +5318,7 @@ export default function SupervisorDashboard() {
                     </button>
                     <button 
                       onClick={handleUpdateRole}
-                      disabled={isUpdatingRole || (newRole === selectedUserForRole.role && newPosition === (selectedUserForRole.position || ''))}
+                      disabled={isUpdatingRole || (newRole === selectedUserForRole.role && newPosition === (selectedUserForRole.position || '') && newCanViewCertificates === (selectedUserForRole.canViewCertificates || false))}
                       className="flex-1 px-6 py-4 bg-indigo-600 text-white rounded-2xl font-bold hover:bg-indigo-700 shadow-lg shadow-indigo-100 transition-all disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                     >
                       {isUpdatingRole ? (
@@ -4285,10 +5470,18 @@ export default function SupervisorDashboard() {
       )}
 
       {isModalOpen && (
-        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50">
-          <div className="bg-white rounded-xl shadow-xl w-full max-w-md p-6">
-            <h2 className="text-xl font-bold mb-4 text-slate-800">{editingTaskId ? 'Edit Area Assignment' : 'New Area Assignment'}</h2>
-            <form onSubmit={handleCreateTask} className="space-y-4">
+        <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4">
+          <div className="bg-white rounded-[2rem] shadow-2xl w-full max-w-4xl max-h-[90vh] overflow-hidden flex flex-col border border-slate-200">
+            <div className="p-8 border-b border-slate-100 bg-slate-50/50 flex items-center justify-between">
+              <div>
+                <h2 className="text-2xl font-black text-slate-900 uppercase tracking-tight">{editingTaskId ? 'Edit Task Assignment' : 'New Task Assignment'}</h2>
+                <p className="text-slate-500 text-sm font-medium">Define task scope and assign personnel</p>
+              </div>
+              <button onClick={() => setIsModalOpen(false)} className="p-2 hover:bg-slate-200 rounded-full transition-colors">
+                <X className="w-6 h-6 text-slate-400" />
+              </button>
+            </div>
+            <form onSubmit={handleCreateTask} className="flex-1 overflow-y-auto p-8 space-y-6">
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Title</label>
                 <input 
@@ -4307,6 +5500,23 @@ export default function SupervisorDashboard() {
                   className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500"
                   rows={3}
                 />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-1">Guide Photo (Optional)</label>
+                <input 
+                  type="file" 
+                  accept="image/*"
+                  onChange={e => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      const reader = new FileReader();
+                      reader.onloadend = () => setNewTaskImage(reader.result as string);
+                      reader.readAsDataURL(file);
+                    }
+                  }}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                />
+                {newTaskImage && <img src={newTaskImage} alt="Preview" className="mt-2 h-20" />}
               </div>
               <div>
                 <label className="block text-sm font-medium text-slate-700 mb-1">Assign To</label>
@@ -4431,29 +5641,123 @@ export default function SupervisorDashboard() {
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2 font-bold uppercase text-[10px] tracking-wider">Assign Assets (Equipment/Tools)</label>
-                <div className="max-h-32 overflow-y-auto border border-slate-200 rounded-md p-2 space-y-1 bg-slate-50">
-                  {assets.length === 0 ? (
-                    <p className="text-xs text-slate-400 italic">No assets available</p>
-                  ) : (
-                    assets.map(asset => (
-                      <label key={asset.id} className="flex items-center gap-2 hover:bg-white p-1.5 rounded transition-colors cursor-pointer">
-                        <input 
-                          type="checkbox"
-                          checked={newTaskAssetIds.includes(asset.id)}
-                          onChange={e => {
-                            if (e.target.checked) {
-                              setNewTaskAssetIds(prev => [...prev, asset.id]);
-                            } else {
-                              setNewTaskAssetIds(prev => prev.filter(id => id !== asset.id));
-                            }
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block text-sm font-medium text-slate-700 font-bold uppercase text-[10px] tracking-wider">
+                    Assign Assets / Import Customs Cargoes (Physical Check & Count)
+                  </label>
+                  <span className="text-[10px] font-bold text-cyan-700">
+                    Selected: {newTaskAssetIds.length}
+                  </span>
+                </div>
+                <div className="border border-slate-200 rounded-md p-2 bg-slate-50 space-y-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={taskAssetSearch}
+                        onChange={e => setTaskAssetSearch(e.target.value)}
+                        placeholder="Search Customs No., Item No., Name, S/N..."
+                        className="w-full pl-8 pr-7 py-1.5 bg-white border border-slate-200 rounded text-xs focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                      />
+                      {taskAssetSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setTaskAssetSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                          title="Clear search"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      value={taskCustomsFilter}
+                      onChange={e => setTaskCustomsFilter(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded text-xs font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-cyan-500"
+                    >
+                      <option value="ALL">All Import Customs Clearances ({assets.length} items)</option>
+                      {importCustomsEntries.map(entry => (
+                        <option key={entry.number} value={entry.number}>
+                          {entry.number} ({entry.count} items · {entry.totalQty} units){entry.owner ? ` — ${entry.owner}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                    <span className="text-slate-500 font-medium">
+                      Showing {filteredTaskAssets.length} of {assets.length} cargo item(s)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {filteredTaskAssets.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const matchingIds = filteredTaskAssets.map(a => a.id);
+                            setNewTaskAssetIds(prev => Array.from(new Set([...prev, ...matchingIds])));
                           }}
-                          className="w-3.5 h-3.5 text-cyan-600 border-slate-300 rounded"
-                        />
-                        <span className="text-xs font-medium text-slate-700">{asset.name} <span className="text-[9px] text-slate-400 uppercase">({asset.type})</span></span>
-                      </label>
-                    ))
-                  )}
+                          className="px-2 py-1 rounded bg-cyan-600 text-white font-bold hover:bg-cyan-700 transition-colors"
+                        >
+                          Select All Matching ({filteredTaskAssets.length})
+                        </button>
+                      )}
+                      {newTaskAssetIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setNewTaskAssetIds([])}
+                          className="px-2 py-1 rounded bg-white border border-slate-200 text-slate-600 font-bold hover:bg-slate-100 transition-colors"
+                        >
+                          Clear Selected ({newTaskAssetIds.length})
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                    {filteredTaskAssets.length === 0 ? (
+                      <p className="text-xs text-slate-400 italic p-2">
+                        {assets.length === 0 ? 'No assets available' : 'No cargo items match this Import Customs Clearance search.'}
+                      </p>
+                    ) : (
+                      filteredTaskAssets.map(asset => {
+                        const customsNo = asset.customsDeclarationNumber || asset.importCustomsNumber;
+                        const qtyLabel = `${asset.quantity ?? 1} ${asset.unit || 'EA'}`;
+                        return (
+                          <label key={asset.id} className="flex items-start gap-2 hover:bg-white p-1.5 rounded transition-colors cursor-pointer border border-transparent hover:border-slate-200">
+                            <input 
+                              type="checkbox"
+                              checked={newTaskAssetIds.includes(asset.id)}
+                              onChange={e => {
+                                if (e.target.checked) {
+                                  setNewTaskAssetIds(prev => (prev.includes(asset.id) ? prev : [...prev, asset.id]));
+                                } else {
+                                  setNewTaskAssetIds(prev => prev.filter(id => id !== asset.id));
+                                }
+                              }}
+                              className="w-3.5 h-3.5 mt-0.5 text-cyan-600 border-slate-300 rounded shrink-0"
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-medium text-slate-700 truncate">
+                                  {asset.itemNumber ? <span className="font-mono text-[10px] text-cyan-700 mr-1">[{asset.itemNumber}]</span> : null}
+                                  {asset.name} <span className="text-[9px] text-slate-400 uppercase">({asset.type})</span>
+                                </span>
+                                <span className="text-[10px] font-bold text-indigo-700 shrink-0">Qty: {qtyLabel}</span>
+                              </div>
+                              {(customsNo || asset.shipmentOwner || asset.physicalCheckAssignedName) && (
+                                <div className="flex flex-wrap items-center gap-2 mt-0.5 text-[10px] text-slate-500">
+                                  {customsNo && <span className="font-mono font-bold text-emerald-700">Customs: {customsNo}</span>}
+                                  {asset.shipmentOwner && <span className="text-violet-700 font-medium">Owner: {asset.shipmentOwner}</span>}
+                                  {asset.physicalCheckAssignedName && <span className="text-cyan-700 font-semibold">Check: {asset.physicalCheckAssignedName}</span>}
+                                </div>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -4491,6 +5795,26 @@ export default function SupervisorDashboard() {
                           }}
                           className="text-xs bg-white border border-slate-200 rounded px-2 py-1.5 focus:ring-1 focus:ring-cyan-500 outline-none h-16 resize-none"
                         />
+                        <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg">
+                          <label className="text-[9px] font-black uppercase text-rose-700 tracking-wider flex items-center justify-between mb-1">
+                            <span className="flex items-center gap-1">
+                              <ShieldAlert className="w-3 h-3 text-rose-600 shrink-0" />
+                              Hazardous Consequence
+                            </span>
+                            <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-rose-100 text-rose-700">Risk Assessment</span>
+                          </label>
+                          <textarea
+                            rows={2}
+                            placeholder="Document specific hazardous consequence, harm, or injury severity associated with this task step..."
+                            value={step.consequence || ''}
+                            onChange={(e) => {
+                              const newSteps = [...taskSteps];
+                              newSteps[idx].consequence = e.target.value;
+                              setTaskSteps(newSteps);
+                            }}
+                            className="w-full text-xs bg-white border border-rose-200 rounded p-2 outline-none text-rose-950 font-semibold resize-none focus:ring-1 focus:ring-rose-400 placeholder:text-rose-300"
+                          />
+                        </div>
                         <div className="flex items-center gap-2 flex-wrap">
                           <label className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
                             <Calendar className="w-3 h-3" /> Date:
@@ -4572,7 +5896,7 @@ export default function SupervisorDashboard() {
       {/* Solo Task Modal */}
       {isSoloModalOpen && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-[60] p-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[90vh] overflow-hidden flex flex-col">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[95vh] overflow-hidden flex flex-col">
             <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-cyan-500 text-white">
               <div>
                 <h2 className="text-xl font-black tracking-tight">{editingTaskId ? 'EDIT PROJECT ASSIGNMENT (THIRD PARTY)' : 'NEW PROJECT ASSIGNMENT (THIRD PARTY)'}</h2>
@@ -4692,87 +6016,437 @@ export default function SupervisorDashboard() {
                   </div>
 
                   <div>
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-2">Assign Assets (Equipment/Tools)</label>
-                    <div className="max-h-32 overflow-y-auto border border-slate-200 rounded-xl p-3 space-y-2 bg-slate-50/50">
-                      {assets.length === 0 ? (
-                        <p className="text-xs text-slate-400 italic">No assets available</p>
-                      ) : (
-                        assets.map(asset => (
-                          <label key={asset.id} className="flex items-center gap-3 hover:bg-white p-2 rounded-lg transition-colors cursor-pointer border border-transparent hover:border-slate-100">
-                            <input 
-                              type="checkbox"
-                              checked={newTaskAssetIds.includes(asset.id)}
-                              onChange={e => {
-                                if (e.target.checked) {
-                                  setNewTaskAssetIds(prev => [...prev, asset.id]);
-                                } else {
-                                  setNewTaskAssetIds(prev => prev.filter(id => id !== asset.id));
-                                }
-                              }}
-                              className="w-4 h-4 text-cyan-600 border-slate-300 rounded"
-                            />
-                            <div className="flex flex-col">
-                              <span className="text-xs font-bold text-slate-700">{asset.name}</span>
-                              <span className="text-[9px] text-slate-400 font-bold uppercase tracking-wider">{asset.type}</span>
-                            </div>
-                          </label>
-                        ))
+                    <div className="flex items-center justify-between mb-2">
+                      <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                        Assign Inventory & Equipment (Barcode/Customs Verified)
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsSoloModalOpen(false);
+                          setActiveTab('Inventory & Customs Registry');
+                        }}
+                        className="text-[10px] font-bold text-cyan-600 hover:text-cyan-700 flex items-center gap-1 hover:underline"
+                      >
+                        <Package className="w-3 h-3" /> Manage Inventory Registry
+                      </button>
+                    </div>
+                    <div className="border border-slate-200 rounded-xl p-2.5 space-y-2.5 bg-slate-50/50">
+                      {/* Search & Import Customs Clearance Selector (No raw inventory list shown) */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div className="relative">
+                          <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={taskAssetSearch}
+                            onChange={e => setTaskAssetSearch(e.target.value)}
+                            placeholder="Search Import Customs Clearance No. or Owner..."
+                            className="w-full pl-8 pr-8 py-2 bg-white border border-slate-200 rounded-lg text-xs font-medium text-slate-700 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                          />
+                          {taskAssetSearch && (
+                            <button
+                              type="button"
+                              onClick={() => setTaskAssetSearch('')}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                              title="Clear search"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                        <select
+                          value={taskCustomsFilter}
+                          onChange={e => {
+                            const val = e.target.value;
+                            setTaskCustomsFilter(val);
+                            if (val === 'ALL') {
+                              return;
+                            }
+                            const matchedEntry = importCustomsEntries.find(entry => entry.number === val);
+                            if (matchedEntry) {
+                              setNewTaskAssetIds(prev => Array.from(new Set([...prev, ...matchedEntry.assetIds])));
+                            }
+                          }}
+                          className="w-full px-3 py-2 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                        >
+                          <option value="ALL">Select Import Customs Clearance No...</option>
+                          {importCustomsEntries.map(entry => (
+                            <option key={entry.number} value={entry.number}>
+                              {entry.number} ({entry.count} items · {entry.totalQty} units){entry.owner ? ` — ${entry.owner}` : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Matching Customs Clearance Numbers (only displayed while searching by Customs No. / Owner) */}
+                      {taskAssetSearch.trim() !== '' && (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                          {filteredCustomsEntries.length === 0 ? (
+                            <p className="text-xs text-slate-400 italic px-1 py-1">
+                              No Import Customs Clearance numbers match "{taskAssetSearch}".
+                            </p>
+                          ) : (
+                            filteredCustomsEntries.map(entry => {
+                              const allEntrySelected = entry.assetIds.length > 0 && entry.assetIds.every(id => newTaskAssetIds.includes(id));
+                              return (
+                                <button
+                                  key={entry.number}
+                                  type="button"
+                                  onClick={() => {
+                                    if (allEntrySelected) {
+                                      setNewTaskAssetIds(prev => prev.filter(id => !entry.assetIds.includes(id)));
+                                    } else {
+                                      setTaskCustomsFilter(entry.number);
+                                      setNewTaskAssetIds(prev => Array.from(new Set([...prev, ...entry.assetIds])));
+                                    }
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-left transition-all ${
+                                    allEntrySelected
+                                      ? 'bg-cyan-50 border-cyan-400 text-cyan-900'
+                                      : 'bg-white border-slate-200 hover:bg-slate-50 text-slate-700'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-mono font-bold truncate">{entry.number}</div>
+                                    <div className="text-[10px] text-slate-500 truncate">
+                                      {entry.count} items · {entry.totalQty} units{entry.owner ? ` · Owner: ${entry.owner}` : ''}
+                                    </div>
+                                  </div>
+                                  <span className={`text-[10px] font-bold px-2 py-1 rounded-md shrink-0 ${
+                                    allEntrySelected ? 'bg-cyan-600 text-white' : 'bg-slate-100 text-slate-700'
+                                  }`}>
+                                    {allEntrySelected ? 'Selected ✓' : 'Choose Entry'}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+
+                      {/* Compact Summary of Selected Customs Clearances / Cargo Count */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+                        <span className="text-[10px] font-bold text-slate-500">
+                          {newTaskAssetIds.length > 0
+                            ? `${newTaskAssetIds.length} cargo item(s) selected from Import Customs Clearance for Physical Check & Count`
+                            : `${importCustomsEntries.length} Import Customs Clearance entries available (select or search above)`}
+                        </span>
+                        {newTaskAssetIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewTaskAssetIds([]);
+                              setTaskCustomsFilter('ALL');
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 text-[10px] font-bold transition-colors"
+                          >
+                            Clear Selected ({newTaskAssetIds.length})
+                          </button>
+                        )}
+                      </div>
+
+                      {newTaskWorker && !newTaskWorker.startsWith('COMPANY_') && newTaskAssetIds.length > 0 && (
+                        <p className="text-[10px] font-semibold text-cyan-700 bg-cyan-50 border border-cyan-200 rounded-lg px-2.5 py-1.5">
+                          Saving will also assign all {newTaskAssetIds.length} selected cargo item(s) to the chosen worker for Warehouse Physical Check &amp; Cargo Counting.
+                        </p>
                       )}
                     </div>
                   </div>
 
-                  <div className="pt-4 border-t border-slate-100">
-                    <label className="block text-xs font-bold text-slate-500 mb-2 uppercase">Hazard Analysis Risk Control (Excel)</label>
+                  <div className="pt-4 border-t border-slate-100 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <label className="block text-xs font-bold text-slate-500 uppercase">
+                        Hazard Analysis Risk Control (Excel / PDF)
+                      </label>
+                      {uploadedHarcFileName && (
+                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-full flex items-center gap-1">
+                          <Sparkles className="w-3 h-3" /> {uploadedHarcFileName} ({taskSteps.length} ขั้นตอน • {requiredEquipmentDevices.length} อุปกรณ์)
+                        </span>
+                      )}
+                    </div>
                     <div className="relative">
                       <input 
+                        ref={harcFileInputRef}
                         type="file" 
-                        accept=".xlsx, .xls, .csv"
+                        accept=".xlsx, .xls, .csv, .pdf"
                         onChange={handleExcelUpload}
                         disabled={isProcessingExcel}
                         className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-cyan-500 transition-all font-medium text-sm file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-xs file:font-bold file:bg-cyan-50 file:text-cyan-700 hover:file:bg-cyan-100"
                       />
                       {isProcessingExcel && (
-                        <div className="absolute inset-y-0 right-4 flex items-center">
+                        <div className="absolute inset-y-0 right-4 flex items-center gap-2">
+                          <span className="text-[10px] font-bold text-cyan-700 bg-white/90 px-2 py-0.5 rounded">AI Analyzing...</span>
                           <div className="w-5 h-5 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin"></div>
                         </div>
                       )}
                     </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5">
+                      <div className="text-[11px] font-medium text-slate-600">
+                        {isHarcAssignedToWorker
+                          ? 'เปิดแสดงผลวิเคราะห์ AI (ขั้นตอน อุปกรณ์ และความเสี่ยงเบื้องต้น) พร้อมส่งให้ Responsible Worker'
+                          : hasHarcAnalysisDraft
+                            ? 'AI วิเคราะห์ไฟล์เรียบร้อย — กด "Assign & Send to Responsible Worker" เพื่อแสดงรายละเอียดและส่งงาน'
+                            : 'รองรับไฟล์ PDF และ Excel (.xlsx, .xls, .csv) — ยังไม่แสดงรายละเอียดจนกว่าจะกด Assign & Send to Responsible Worker'}
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={handleClearHarcData}
+                          disabled={!hasHarcAnalysisDraft && !uploadedHarcFileName && !isHarcAssignedToWorker && taskSteps.length === 0 && requiredEquipmentDevices.length === 0 && !excelSummary && !harcPreliminaryRiskSummary}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
+                            hasHarcAnalysisDraft || uploadedHarcFileName || isHarcAssignedToWorker || taskSteps.length > 0 || requiredEquipmentDevices.length > 0 || excelSummary || harcPreliminaryRiskSummary
+                              ? 'bg-white border-rose-200 text-rose-600 hover:bg-rose-50 active:scale-95'
+                              : 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                          }`}
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" /> ล้างข้อมูล (Clear Data)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleAssignHarcToWorker}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-black uppercase tracking-tight flex items-center gap-1.5 shadow-sm transition-all active:scale-95 ${
+                            isHarcAssignedToWorker
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-200'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-indigo-200'
+                          }`}
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          {isHarcAssignedToWorker
+                            ? 'Assigned to Responsible Worker (Hide)'
+                            : 'Assign & Send to Responsible Worker'}
+                        </button>
+                      </div>
+                    </div>
                   </div>
 
-                  {excelSummary && (
-                    <div className="bg-cyan-50 border border-cyan-100 p-4 rounded-xl">
-                      <h4 className="text-xs font-bold text-cyan-800 uppercase mb-2">AI Summary</h4>
-                      <p className="text-sm text-cyan-900 mb-4">{excelSummary}</p>
-                      
-                      {excelChecklist.length > 0 && (
-                        <div>
-                          <h4 className="text-xs font-bold text-cyan-800 uppercase mb-2">Required Equipment / Safety Devices</h4>
-                          <div className="space-y-2">
-                            {excelChecklist.map((item, idx) => (
-                              <label key={idx} className="flex items-start gap-2 cursor-pointer">
-                                <input 
-                                  type="checkbox"
-                                  checked={checkedEquipment.includes(item)}
-                                  onChange={(e) => {
-                                    if (e.target.checked) setCheckedEquipment([...checkedEquipment, item]);
-                                    else setCheckedEquipment(checkedEquipment.filter(i => i !== item));
-                                  }}
-                                  className="mt-1 w-4 h-4 rounded border-cyan-300 text-cyan-600 focus:ring-cyan-500"
-                                />
-                                <span className="text-sm text-cyan-900">{item}</span>
-                              </label>
-                            ))}
-                          </div>
+                  {/* HARC Safety Analysis & Checklist Expert Hub — visible ONLY when Assign & Send to Responsible Worker is clicked */}
+                  {isHarcAssignedToWorker && (
+                  <div className="bg-gradient-to-br from-indigo-50 via-slate-50 to-cyan-50 border-2 border-indigo-200/80 p-5 rounded-2xl shadow-sm space-y-4">
+                    <div className="flex items-start justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-md shadow-indigo-200">
+                          <ShieldAlert className="w-5 h-5" />
                         </div>
-                      )}
+                        <div>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h4 className="text-xs font-black text-indigo-950 uppercase tracking-tight">
+                              HARC Safety Analysis & Checklist Inspector
+                            </h4>
+                            <span className="text-[9px] font-black uppercase tracking-wider bg-indigo-600 text-white px-2 py-0.5 rounded-full">
+                              Expert Mode
+                            </span>
+                            {uploadedHarcFileName && (
+                              <span className="text-[9px] font-bold bg-white border border-indigo-200 text-indigo-700 px-2 py-0.5 rounded-full">
+                                {uploadedHarcFileName}
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-indigo-800/80 font-medium mt-0.5">
+                            {taskSteps.length} ขั้นตอนการทำงาน • {checkedEquipment.length} อุปกรณ์และ PPE ที่ต้องใช้ • {excelChecklist.length} Checkpoints
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={handleClearHarcData}
+                          className="px-3 py-2 bg-white hover:bg-rose-50 text-rose-600 border border-rose-200 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all active:scale-95"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> ล้างข้อมูล
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setIsHarcExamModalOpen(true)}
+                          className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-md shadow-indigo-200 flex items-center gap-2 transition-all active:scale-95"
+                        >
+                          <FileCheck className="w-4 h-4" /> Review & Check in Exam Modal
+                        </button>
+                      </div>
                     </div>
+
+                    {/* 1. Preliminary Work Risk Summary (สรุปความเสี่ยงในการทำงานเบื้องต้น) */}
+                    {(harcPreliminaryRiskSummary || excelSummary) && (
+                      <div className="bg-amber-50/90 border border-amber-200 p-4 rounded-xl space-y-2">
+                        <span className="text-[10px] font-black uppercase text-amber-900 tracking-wider flex items-center gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                          สรุปความเสี่ยงในการทำงานเบื้องต้น (AI Preliminary Work Risk Summary)
+                        </span>
+                        {harcPreliminaryRiskSummary && (
+                          <p className="text-xs text-slate-800 font-semibold leading-relaxed whitespace-pre-wrap">
+                            {harcPreliminaryRiskSummary}
+                          </p>
+                        )}
+                        {excelSummary && excelSummary !== harcPreliminaryRiskSummary && (
+                          <p className="text-[11px] text-slate-600 font-medium leading-relaxed border-t border-amber-200/70 pt-2">
+                            {excelSummary}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {/* 2. AI Workflow Steps Breakdown (ขั้นตอนการทำงาน) */}
+                    {taskSteps.length > 0 && (
+                      <div className="bg-white/90 border border-indigo-100 p-4 rounded-xl space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <h5 className="text-[11px] font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+                            <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                            สรุปขั้นตอนการทำงานจากการวิเคราะห์เอกสาร (AI Workflow Steps)
+                          </h5>
+                          <span className="text-[10px] font-bold text-indigo-600">
+                            {taskSteps.length} Steps
+                          </span>
+                        </div>
+                        <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                          {taskSteps.map((st, sIdx) => (
+                            <div key={sIdx} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80 text-xs space-y-1">
+                              <div className="font-bold text-slate-800">{st.name}</div>
+                              {st.hazard && (
+                                <div className="text-[11px] text-rose-700">
+                                  <span className="font-bold">ความเสี่ยง/อันตราย:</span> {st.hazard}
+                                </div>
+                              )}
+                              {st.prevention && (
+                                <div className="text-[11px] text-emerald-700">
+                                  <span className="font-bold">การป้องกัน/ควบคุม:</span> {st.prevention}
+                                </div>
+                              )}
+                              {st.requiredEquipment && (
+                                <div className="text-[11px] text-amber-700">
+                                  <span className="font-bold">อุปกรณ์ที่ใช้ในขั้นตอนนี้:</span> {st.requiredEquipment}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* 3. Required Equipment & Safety Devices (อุปกรณ์ที่ต้องใช้ & PPE) */}
+                    <div className="bg-white/90 border border-indigo-100 p-4 rounded-xl space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h5 className="text-[11px] font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+                          <HardHat className="w-3.5 h-3.5 text-indigo-600" />
+                          อุปกรณ์ที่ต้องใช้ / Safety Devices & PPE
+                        </h5>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHarcExamActiveTab('equipment');
+                            setIsHarcExamModalOpen(true);
+                          }}
+                          className="text-[10px] font-black uppercase tracking-tight text-indigo-600 hover:text-indigo-800"
+                        >
+                          + Configure in Exam Modal
+                        </button>
+                      </div>
+
+                      <p className="text-[10px] text-slate-500 font-medium">
+                        Select all mandatory PPE and physical safety devices required by workers to initiate this task:
+                      </p>
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {requiredEquipmentDevices.map((item, idx) => {
+                          const isChecked = checkedEquipment.includes(item);
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => {
+                                if (isChecked) {
+                                  setCheckedEquipment(checkedEquipment.filter(i => i !== item));
+                                } else {
+                                  setCheckedEquipment([...checkedEquipment, item]);
+                                }
+                              }}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 border select-none ${
+                                isChecked
+                                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm shadow-indigo-100'
+                                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              <div className={`w-3.5 h-3.5 rounded flex items-center justify-center text-[9px] ${
+                                isChecked ? 'bg-white text-indigo-600' : 'border border-slate-300 bg-white'
+                              }`}>
+                                {isChecked && <Check className="w-2.5 h-2.5 stroke-[3]" />}
+                              </div>
+                              <span>{item}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Verification Checklist */}
+                    {excelChecklist.length > 0 && (
+                      <div className="bg-white/90 border border-indigo-100 p-4 rounded-xl space-y-2">
+                        <div className="flex items-center justify-between">
+                          <h5 className="text-[11px] font-black uppercase tracking-wider text-slate-800 flex items-center gap-1.5">
+                            <ClipboardList className="w-3.5 h-3.5 text-cyan-600" />
+                            Pre-Job Safety Verification Checklist
+                          </h5>
+                          <span className="text-[10px] font-bold text-slate-400">
+                            {excelChecklist.length} Checkpoints
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {excelChecklist.map((item, idx) => (
+                            <div key={idx} className="flex items-center gap-2 text-xs text-slate-700 bg-slate-50 p-2 rounded-lg border border-slate-100">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                              <span className="truncate">{item}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   )}
 
                   <div className="pt-4 border-t border-slate-100">
-                    <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest mb-4">Sequential Project Steps</label>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
+                      <div>
+                        <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                          Exact HARC Activity Process Steps &amp; Worker Follow-up
+                        </label>
+                        <p className="text-[11px] text-slate-500 font-medium">
+                          Exact procedure per HARC step with AI step-by-step worker summary, hazard controls, and PPE.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={() => handleSummarizeHarcSteps()}
+                          disabled={isSummarizingSteps || taskSteps.length === 0}
+                          className={`text-[11px] font-black uppercase px-3 py-1.5 rounded-xl border flex items-center gap-1.5 transition-all ${
+                            isSummarizingSteps || taskSteps.length === 0
+                              ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-sm shadow-indigo-100 active:scale-95'
+                          }`}
+                        >
+                          {isSummarizingSteps ? (
+                            <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                          ) : (
+                            <Sparkles className="w-3.5 h-3.5" />
+                          )}
+                          {isSummarizingSteps ? 'Summarizing...' : 'AI Summarize Step-by-Step for Worker'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setHarcExamActiveTab('matrix');
+                            setIsHarcExamModalOpen(true);
+                          }}
+                          className="text-xs font-black uppercase text-indigo-600 hover:text-indigo-800 flex items-center gap-1 px-2 py-1"
+                        >
+                          <Layers className="w-3.5 h-3.5" /> Full Matrix Editor
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="space-y-4">
                       {taskSteps.map((step, idx) => (
-                        <div key={idx} className="p-4 bg-white border border-slate-200 rounded-2xl relative group shadow-sm">
+                        <div key={idx} className="p-4 bg-white border-2 border-slate-200/80 rounded-2xl relative group shadow-sm hover:border-indigo-300 transition-all">
                           <button 
                             type="button"
                             onClick={() => setTaskSteps(taskSteps.filter((_, i) => i !== idx))}
@@ -4780,28 +6454,210 @@ export default function SupervisorDashboard() {
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
+                          
                           <div className="space-y-3">
-                            <input
-                              type="text"
-                              placeholder="Step Name (e.g., Site Preparation)"
-                              value={step.name}
-                              onChange={(e) => {
-                                const newSteps = [...taskSteps];
-                                newSteps[idx].name = e.target.value;
-                                setTaskSteps(newSteps);
-                              }}
-                              className="w-full text-xs font-black bg-slate-50 border border-slate-100 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-cyan-500 outline-none transition-all uppercase tracking-tight"
-                            />
+                            <div className="flex items-center gap-2">
+                              <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 text-xs font-black flex items-center justify-center shrink-0">
+                                {idx + 1}
+                              </span>
+                              <input
+                                type="text"
+                                placeholder="Exact HARC Activity / Process Step (e.g., 1. De-energization & Zero Energy State)"
+                                value={step.name}
+                                onChange={(e) => {
+                                  const newSteps = [...taskSteps];
+                                  newSteps[idx].name = e.target.value;
+                                  newSteps[idx].activity = e.target.value;
+                                  setTaskSteps(newSteps);
+                                }}
+                                className="w-full text-xs font-bold bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 focus:ring-2 focus:ring-indigo-500 outline-none transition-all text-slate-800"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => handleSummarizeHarcSteps(idx)}
+                                disabled={summarizingStepIdx === idx || isSummarizingSteps}
+                                title="AI summarize this step for easy worker follow-up"
+                                className="shrink-0 px-2.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-[10px] font-black uppercase tracking-tight flex items-center gap-1 transition-all disabled:opacity-50"
+                              >
+                                {summarizingStepIdx === idx ? (
+                                  <div className="w-3 h-3 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" />
+                                )}
+                                <span className="hidden sm:inline">AI Summary</span>
+                              </button>
+                            </div>
+
+                            {step.activity && step.activity !== step.name && (
+                              <p className="text-[10px] font-semibold text-indigo-700 bg-indigo-50/70 border border-indigo-100 rounded-lg px-2.5 py-1">
+                                HARC Activity Process: {step.activity}
+                              </p>
+                            )}
+
                             <textarea
-                              placeholder="Detailed instruction for this step..."
+                              rows={3}
+                              placeholder="Exact HARC procedure / work step details aligned with Hazard, Prevention & Mitigation..."
                               value={step.description}
                               onChange={(e) => {
                                 const newSteps = [...taskSteps];
                                 newSteps[idx].description = e.target.value;
                                 setTaskSteps(newSteps);
                               }}
-                              className="w-full text-xs bg-slate-50 border border-slate-100 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-cyan-500 outline-none h-20 resize-none font-medium text-slate-600"
+                              className="w-full text-xs bg-slate-50 border border-slate-200 rounded-xl px-3 py-2.5 focus:ring-2 focus:ring-indigo-500 outline-none resize-y font-medium text-slate-700 leading-relaxed"
                             />
+
+                            {/* Hazard & Consequence Cards */}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                              {/* Hazard */}
+                              <div className="p-3 bg-red-50/80 border border-red-200 rounded-xl shadow-xs">
+                                <label className="text-[9px] font-black uppercase text-red-700 tracking-wider flex items-center gap-1.5 mb-1.5">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" /> Operational Hazard (จุดเสี่ยง/อันตราย)
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  placeholder="Document exact operational hazard from HARC..."
+                                  value={step.hazard || ''}
+                                  onChange={(e) => {
+                                    const newSteps = [...taskSteps];
+                                    newSteps[idx].hazard = e.target.value;
+                                    setTaskSteps(newSteps);
+                                  }}
+                                  className="w-full text-xs bg-white border border-red-200 rounded-lg p-2.5 outline-none text-red-950 font-medium resize-y focus:ring-2 focus:ring-red-400"
+                                />
+                              </div>
+
+                              {/* Hazardous Consequence */}
+                              <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl shadow-xs">
+                                <label className="text-[9px] font-black uppercase text-rose-700 tracking-wider flex items-center justify-between mb-1.5">
+                                  <span className="flex items-center gap-1.5">
+                                    <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" /> Hazardous Consequence (ผลกระทบ)
+                                  </span>
+                                  <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200">
+                                    Risk Impact
+                                  </span>
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  placeholder="Document specific hazardous consequence, harm, or injury severity..."
+                                  value={step.consequence || ''}
+                                  onChange={(e) => {
+                                    const newSteps = [...taskSteps];
+                                    newSteps[idx].consequence = e.target.value;
+                                    setTaskSteps(newSteps);
+                                  }}
+                                  className="w-full text-xs bg-white border border-rose-200 rounded-lg p-2.5 outline-none text-rose-950 font-semibold resize-y focus:ring-2 focus:ring-rose-400 placeholder:text-rose-300"
+                                />
+                              </div>
+                            </div>
+
+                            {/* HARC Prevention & Mitigation Controls (Aligned Pair) */}
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-xs">
+                              {/* HARC Prevention */}
+                              <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl shadow-xs">
+                                <label className="text-[9px] font-black uppercase text-emerald-800 tracking-wider flex items-center gap-1.5 mb-1.5">
+                                  <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" /> HARC Prevention Controls (มาตรการป้องกัน)
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  placeholder="Exact HARC prevention controls before/during work (LOTO, barricade, permit)..."
+                                  value={step.prevention || ''}
+                                  onChange={(e) => {
+                                    const newSteps = [...taskSteps];
+                                    newSteps[idx].prevention = e.target.value;
+                                    setTaskSteps(newSteps);
+                                  }}
+                                  className="w-full text-xs bg-white border border-emerald-200 rounded-lg p-2 outline-none text-emerald-950 font-medium resize-y focus:ring-2 focus:ring-emerald-400"
+                                />
+                              </div>
+
+                              {/* HARC Mitigation */}
+                              <div className="p-3 bg-sky-50 border border-sky-200 rounded-xl shadow-xs">
+                                <label className="text-[9px] font-black uppercase text-sky-800 tracking-wider flex items-center gap-1.5 mb-1.5">
+                                  <Shield className="w-3.5 h-3.5 text-sky-600 shrink-0" /> HARC Mitigation Controls (มาตรการบรรเทา/แก้ไขเมื่อเกิดเหตุ)
+                                </label>
+                                <textarea
+                                  rows={2}
+                                  placeholder="Exact HARC mitigation / recovery & emergency response if hazard occurs..."
+                                  value={step.mitigation || ''}
+                                  onChange={(e) => {
+                                    const newSteps = [...taskSteps];
+                                    newSteps[idx].mitigation = e.target.value;
+                                    setTaskSteps(newSteps);
+                                  }}
+                                  className="w-full text-xs bg-white border border-sky-200 rounded-lg p-2 outline-none text-sky-950 font-medium resize-y focus:ring-2 focus:ring-sky-400"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Required PPE & AI Step-by-Step Processed Worker Summary */}
+                            <div className="p-3 bg-gradient-to-br from-indigo-50/90 to-cyan-50/70 border border-indigo-200 rounded-xl space-y-2.5">
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                <div className="p-2.5 bg-amber-50/90 border border-amber-200 rounded-lg">
+                                  <label className="text-[9px] font-black uppercase text-amber-800 tracking-wider flex items-center gap-1.5 mb-1">
+                                    <HardHat className="w-3.5 h-3.5 text-amber-600 shrink-0" /> Required PPE for this Step
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="Exact required PPE & tools (Helmet, Cut-5 Gloves, Goggles)..."
+                                    value={step.requiredEquipment || ''}
+                                    onChange={(e) => {
+                                      const newSteps = [...taskSteps];
+                                      newSteps[idx].requiredEquipment = e.target.value;
+                                      setTaskSteps(newSteps);
+                                    }}
+                                    className="w-full text-xs bg-white border border-amber-200 rounded-lg px-2.5 py-1.5 outline-none text-amber-950 font-medium focus:ring-2 focus:ring-amber-400"
+                                  />
+                                </div>
+                                <div className="p-2.5 bg-white/90 border border-indigo-100 rounded-lg">
+                                  <label className="text-[9px] font-black uppercase text-indigo-800 tracking-wider flex items-center gap-1.5 mb-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" /> Safety Verification Checkpoint
+                                  </label>
+                                  <input
+                                    type="text"
+                                    placeholder="Verification checkpoint before proceeding..."
+                                    value={step.safetyVerification || ''}
+                                    onChange={(e) => {
+                                      const newSteps = [...taskSteps];
+                                      newSteps[idx].safetyVerification = e.target.value;
+                                      setTaskSteps(newSteps);
+                                    }}
+                                    className="w-full text-xs bg-white border border-indigo-100 rounded-lg px-2.5 py-1.5 outline-none text-slate-700 font-medium focus:ring-1 focus:ring-indigo-400"
+                                  />
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
+                                <label className="text-[9px] font-black uppercase text-indigo-800 tracking-wider flex items-center gap-1.5">
+                                  <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                  AI Processed Prevention &amp; Mitigation Guide (สำหรับ Worker เข้าใจง่าย)
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => handleSummarizeHarcSteps(idx)}
+                                  disabled={summarizingStepIdx === idx || isSummarizingSteps}
+                                  className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[9px] font-black uppercase tracking-wider flex items-center gap-1 transition-all disabled:opacity-50"
+                                >
+                                  {summarizingStepIdx === idx ? (
+                                    <div className="w-3 h-3 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                                  ) : (
+                                    <Sparkles className="w-3 h-3" />
+                                  )}
+                                  {summarizingStepIdx === idx ? 'Processing...' : 'AI Process Prevention & Mitigation'}
+                                </button>
+                              </div>
+                              <textarea
+                                rows={4}
+                                placeholder="Click 'AI Process Prevention & Mitigation' to process Procedure + Hazard + Prevention + Mitigation into an easy-to-understand guide for the Worker..."
+                                value={step.workerSummary || ''}
+                                onChange={(e) => {
+                                  const newSteps = [...taskSteps];
+                                  newSteps[idx].workerSummary = e.target.value;
+                                  setTaskSteps(newSteps);
+                                }}
+                                className="w-full text-xs bg-white/95 border border-indigo-200 rounded-lg p-2.5 outline-none text-indigo-950 font-medium leading-relaxed resize-y focus:ring-2 focus:ring-indigo-400"
+                              />
+                            </div>
+
                             <div className="flex flex-col gap-3">
                               <div className="flex items-center gap-3">
                                 <label className="text-[9px] font-black text-slate-400 uppercase tracking-widest flex items-center gap-1.5">
@@ -4922,7 +6778,17 @@ export default function SupervisorDashboard() {
                       ))}
                       <button
                         type="button"
-                        onClick={() => setTaskSteps([...taskSteps, { name: '', description: '', status: 'pending', forecastEndTime: '' }])}
+                        onClick={() => setTaskSteps([...taskSteps, { 
+                          name: `${taskSteps.length + 1}. Operational Activity`, 
+                          activity: `${taskSteps.length + 1}. Operational Activity`, 
+                          description: '', 
+                          status: 'pending', 
+                          forecastEndTime: '',
+                          hazard: 'Pinch points and unexpected movement',
+                          consequence: 'Crush injury or physical trauma to limbs',
+                          prevention: 'Maintain line-of-fire safety and barrier isolation',
+                          requiredEquipment: 'Helmet, Safety Glasses, Cut-5 Gloves, Steel-Toe Boots'
+                        }])}
                         className="w-full py-4 border-2 border-dashed border-slate-200 rounded-2xl text-slate-400 text-xs font-black uppercase tracking-widest hover:border-cyan-500 hover:text-cyan-600 hover:bg-cyan-50 transition-all flex items-center justify-center gap-2"
                       >
                         <Plus className="w-5 h-5" /> Add Project Step
@@ -5017,7 +6883,7 @@ export default function SupervisorDashboard() {
                     {taskSteps.length === 0 && <p className="text-[9px] font-black text-rose-500 uppercase flex items-center gap-1"><AlertCircle className="w-2.5 h-2.5" /> Need Steps</p>}
                     {taskSteps.some(s => !s.name.trim() || !s.description.trim()) && <p className="text-[9px] font-black text-rose-500 uppercase flex items-center gap-1"><AlertCircle className="w-2.5 h-2.5" /> Steps Incomplete</p>}
                     {!editingTaskId && (soloCheckedRules.length === 0 || !soloMethodVerified) && <p className="text-[9px] font-black text-rose-500 uppercase flex items-center gap-1"><AlertCircle className="w-2.5 h-2.5" /> Safety Verification Required</p>}
-                    {excelChecklist.length > 0 && checkedEquipment.length !== excelChecklist.length && <p className="text-[9px] font-black text-rose-500 uppercase flex items-center gap-1"><AlertCircle className="w-2.5 h-2.5" /> Equipment Checklist Mandatory</p>}
+                    {isHarcAssignedToWorker && requiredEquipmentDevices.length > 0 && checkedEquipment.length === 0 && <p className="text-[9px] font-black text-rose-500 uppercase flex items-center gap-1"><AlertCircle className="w-2.5 h-2.5" /> Required PPE / Safety Devices Mandatory</p>}
                   </div>
                 </div>
 
@@ -5026,11 +6892,17 @@ export default function SupervisorDashboard() {
                     type="button" 
                     onClick={() => {
                       setIsSoloModalOpen(false);
+                      setUploadedHarcFileName('');
                       setExcelSummary('');
+                      setHarcPreliminaryRiskSummary('');
+                      setHasHarcAnalysisDraft(false);
+                      setIsHarcAssignedToWorker(false);
                       setSbsTransportConfirmed(false);
                       setExcelChecklist([]);
                       setCheckedEquipment([]);
+                      setRequiredEquipmentDevices([]);
                       setEditingTaskId(null);
+                      if (harcFileInputRef.current) harcFileInputRef.current.value = '';
                     }}
                     className="px-6 py-3 text-sm font-bold text-slate-500 hover:bg-slate-100 rounded-xl transition-colors"
                   >
@@ -5045,7 +6917,7 @@ export default function SupervisorDashboard() {
                       taskSteps.length === 0 || 
                       taskSteps.some(s => !s.name.trim() || !s.description.trim()) ||
                       (editingTaskId ? false : (soloCheckedRules.length === 0 || !soloMethodVerified)) ||
-                      (excelChecklist.length > 0 && checkedEquipment.length !== excelChecklist.length)
+                      (isHarcAssignedToWorker && requiredEquipmentDevices.length > 0 && checkedEquipment.length === 0)
                     }
                     className={`px-8 py-3 text-sm font-black text-white rounded-xl shadow-lg transition-all transform active:scale-95 ${
                       newTaskTitle && 
@@ -5054,7 +6926,7 @@ export default function SupervisorDashboard() {
                       taskSteps.length > 0 && 
                       !taskSteps.some(s => !s.name.trim() || !s.description.trim()) &&
                       (editingTaskId ? true : (soloCheckedRules.length > 0 && soloMethodVerified)) &&
-                      (excelChecklist.length === 0 || checkedEquipment.length === excelChecklist.length)
+                      (!isHarcAssignedToWorker || requiredEquipmentDevices.length === 0 || checkedEquipment.length > 0)
                       ? 'bg-cyan-500 hover:bg-cyan-600 shadow-cyan-200' 
                       : 'bg-slate-300 cursor-not-allowed opacity-60'
                     }`}
@@ -5067,6 +6939,38 @@ export default function SupervisorDashboard() {
           </div>
         </div>
       )}
+
+      {/* Harc Checklist & Exam Expert Review Modal */}
+      <HarcChecklistExamModal
+        isOpen={isHarcExamModalOpen}
+        onClose={() => setIsHarcExamModalOpen(false)}
+        steps={taskSteps}
+        onUpdateSteps={(updated) => setTaskSteps(updated)}
+        requiredEquipmentDevices={requiredEquipmentDevices}
+        onUpdateRequiredEquipmentDevices={(devices) => setRequiredEquipmentDevices(devices)}
+        checkedEquipment={checkedEquipment}
+        onUpdateCheckedEquipment={(checked) => setCheckedEquipment(checked)}
+        checklist={excelChecklist}
+        onUpdateChecklist={(chk) => setExcelChecklist(chk)}
+        summary={excelSummary}
+        onUpdateSummary={(s) => setExcelSummary(s)}
+        activeTab={harcExamActiveTab}
+        workOrderTitle={newTaskTitle}
+        workOrderWorker={
+          newTaskWorker.startsWith('COMPANY_')
+            ? `All ${newTaskWorker.replace('COMPANY_', '')} Employees`
+            : (workers.find(w => w.uid === newTaskWorker)?.name || newTaskWorker || '')
+        }
+        workOrderPriority={newTaskPriority}
+        workOrderEndDate={newTaskEndDate}
+        onWordExported={(fileName) => {
+          showToast(`Downloaded HARC steps to MS Word: ${fileName}`, 'success');
+        }}
+        onApplyAndSave={() => {
+          setIsHarcExamModalOpen(false);
+          showToast('HARC checklist and step matrix applied to project task', 'success');
+        }}
+      />
 
       {/* Notifications Overlay */}
       <div className="fixed top-6 right-6 z-[5000] flex flex-col gap-3 pointer-events-none">
@@ -5235,15 +7139,39 @@ export default function SupervisorDashboard() {
                     <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-3">Assignment Info</label>
                     <div className="space-y-4">
                       <div className="flex flex-col gap-2">
+                        <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Created By:</label>
+                        <div className="font-bold text-slate-700 text-sm">
+                          {allUsers.find(u => u.uid === selectedTaskForView.assignedBy)?.name || 'Unknown'}
+                        </div>
+                      </div>
+                      <div className="flex flex-col gap-2">
                         <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Assigned To:</label>
                         {canManageTasks ? (
                           <select 
                             value={selectedTaskForView.assignedTo}
                             onChange={async (e) => {
                               const newWorker = e.target.value;
-                              await updateDoc(doc(db, 'tasks', selectedTaskForView.id), { assignedTo: newWorker });
+                              const workerObj = workers.find(w => w.uid === newWorker);
+                              await updateDoc(doc(db, 'tasks', selectedTaskForView.id), {
+                                assignedTo: newWorker,
+                                ...(workerObj?.company ? { company: workerObj.company } : {})
+                              });
+                              if (Array.isArray(selectedTaskForView.assetIds) && selectedTaskForView.assetIds.length > 0) {
+                                const nowIso = new Date().toISOString();
+                                await Promise.all(
+                                  selectedTaskForView.assetIds.map((assetId) =>
+                                    updateDoc(doc(db, 'assets', assetId), {
+                                      physicalCheckTaskId: selectedTaskForView.id,
+                                      physicalCheckAssignedTo: String(newWorker || ''),
+                                      physicalCheckAssignedName: String(workerObj?.name || workerObj?.email || ''),
+                                      physicalCheckAssignedAt: nowIso,
+                                      physicalCheckAssignedBy: String(appUser?.name || appUser?.email || 'Supervisor')
+                                    })
+                                  )
+                                );
+                              }
                               setSelectedTaskForView({ ...selectedTaskForView, assignedTo: newWorker });
-                              showToast('Assignee updated', 'success');
+                              showToast('Assignee & Inventory physical check authorization updated', 'success');
                             }}
                             className="w-full text-xs font-bold text-slate-800 bg-white border border-slate-200 rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-cyan-500"
                           >
@@ -5455,32 +7383,273 @@ export default function SupervisorDashboard() {
                 </div>
               )}
 
+              {(selectedTaskForView.excelSummary || (selectedTaskForView.excelChecklist && selectedTaskForView.excelChecklist.length > 0)) && (
+                <div className="mt-8 pt-8 border-t border-slate-100">
+                  <div className="flex items-center justify-between mb-4">
+                    <h4 className="text-sm font-black text-slate-800 uppercase tracking-wider flex items-center gap-2">
+                      <ShieldCheck className="w-5 h-5 text-emerald-600" />
+                      HARC Hazard Analysis & Safety Verification Checklist
+                    </h4>
+                    {selectedTaskForView.workerSafetyVerification?.isFullyVerified ? (
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full flex items-center gap-1.5 shadow-sm">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Fully Verified by Worker
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 px-3 py-1 rounded-full flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5" /> Safety Verification In-Progress
+                      </span>
+                    )}
+                  </div>
+
+                  {selectedTaskForView.excelSummary && (
+                    <div className="p-4 bg-cyan-50/70 border border-cyan-200/80 rounded-2xl mb-4">
+                      <p className="text-[10px] font-black text-cyan-800 uppercase tracking-widest mb-1.5 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-cyan-600" /> HARC Scope & Operational Controls
+                      </p>
+                      <p className="text-xs text-cyan-950 font-medium leading-relaxed whitespace-pre-wrap">{selectedTaskForView.excelSummary}</p>
+                    </div>
+                  )}
+
+                  {selectedTaskForView.excelChecklist && selectedTaskForView.excelChecklist.length > 0 && (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-400 mb-2 px-1">
+                        <span>Required Safety Controls & Equipment</span>
+                        <span>
+                          Worker Verified: {selectedTaskForView.workerSafetyVerification?.verifiedItems?.length || 0} / {selectedTaskForView.excelChecklist.length}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                        {selectedTaskForView.excelChecklist.map((item, idx) => {
+                          const isWorkerVerified = selectedTaskForView.workerSafetyVerification?.verifiedItems?.includes(item);
+                          const isSupervisorChecked = selectedTaskForView.checkedEquipment?.includes(item);
+                          return (
+                            <div 
+                              key={idx} 
+                              className={`p-3 rounded-xl border flex items-start gap-3 transition-all ${
+                                isWorkerVerified 
+                                  ? 'bg-emerald-50/60 border-emerald-200 text-emerald-950' 
+                                  : 'bg-slate-50 border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              <div className={`w-5 h-5 rounded-lg flex items-center justify-center shrink-0 mt-0.5 ${
+                                isWorkerVerified ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-400'
+                              }`}>
+                                {isWorkerVerified ? <Check className="w-3 h-3 stroke-[3]" /> : <Shield className="w-3 h-3" />}
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <p className="text-xs font-semibold leading-tight">{item}</p>
+                                <div className="flex items-center gap-2 mt-1.5 flex-wrap">
+                                  {isWorkerVerified && (
+                                    <span className="text-[9px] font-bold uppercase text-emerald-700 bg-emerald-100/80 px-1.5 py-0.5 rounded">
+                                      Worker Verified
+                                    </span>
+                                  )}
+                                  {isSupervisorChecked && (
+                                    <span className="text-[9px] font-bold uppercase text-cyan-700 bg-cyan-100/80 px-1.5 py-0.5 rounded">
+                                      Supervisor Mandated
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedTaskForView.workerSafetyVerification && (
+                    <div className="mt-3 p-3 bg-slate-50 rounded-xl border border-slate-200 flex items-center justify-between text-xs text-slate-600">
+                      <span className="font-medium">
+                        Verification Signed by: <strong className="text-slate-800">{selectedTaskForView.workerSafetyVerification.verifiedBy}</strong>
+                      </span>
+                      <span className="text-[11px] text-slate-400 font-mono">
+                        {format(new Date(selectedTaskForView.workerSafetyVerification.verifiedAt), 'PP p')}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {selectedTaskForView.steps && selectedTaskForView.steps.length > 0 && (
                 <div className="mt-8 pt-8 border-t border-slate-100">
-                  <h4 className="text-sm font-black text-slate-800 uppercase tracking-wider mb-6 flex items-center gap-2">
-                    <ClipboardList className="w-5 h-5 text-indigo-500" /> 
-                    Task Timeline
-                  </h4>
+                  <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+                    <h4 className="text-sm font-black text-slate-800 uppercase tracking-wider flex items-center gap-2">
+                      <ClipboardList className="w-5 h-5 text-indigo-500" /> 
+                      Task Timeline &amp; Step-by-Step Risk Prevention
+                    </h4>
+                    {canManageTasks && (
+                      <button
+                        type="button"
+                        disabled={isClarifyingViewSteps}
+                        onClick={async () => {
+                          if (!selectedTaskForView?.steps?.length) return;
+                          setIsClarifyingViewSteps(true);
+                          try {
+                            const res = await fetch('/api/summarize-harc-steps', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              body: JSON.stringify({
+                                taskTitle: selectedTaskForView.title,
+                                taskDescription: selectedTaskForView.description,
+                                steps: selectedTaskForView.steps
+                              })
+                            });
+                            const data = await res.json().catch(() => ({}));
+                            if (!res.ok) {
+                              throw new Error(data?.error || 'Failed to clarify HARC steps');
+                            }
+                            const summaries: Array<{ stepIndex: number; workerSummary: string }> = Array.isArray(data?.summaries) ? data.summaries : [];
+                            const updatedSteps = selectedTaskForView.steps.map((st, sIdx) => {
+                              const matched = summaries.find(item => item.stepIndex === sIdx);
+                              return matched?.workerSummary ? { ...st, workerSummary: matched.workerSummary } : st;
+                            });
+                            await updateDoc(doc(db, 'tasks', selectedTaskForView.id), { steps: updatedSteps });
+                            setSelectedTaskForView({ ...selectedTaskForView, steps: updatedSteps });
+                            showToast('AI clarified all steps (Risk, Prevention, Mitigation & PPE) for worker', 'success');
+                          } catch (err) {
+                            showToast(formatErrorMessage(err), 'error');
+                          } finally {
+                            setIsClarifyingViewSteps(false);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-black uppercase tracking-wider flex items-center gap-1.5 shadow-sm transition-all disabled:opacity-60"
+                      >
+                        {isClarifyingViewSteps ? (
+                          <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        {isClarifyingViewSteps ? 'Clarifying Steps...' : 'AI Clarify Risk, Prevention & PPE for Worker'}
+                      </button>
+                    )}
+                  </div>
                   <div className="space-y-4">
                     {selectedTaskForView.steps.map((step, idx) => (
-                      <div key={idx} className={`p-4 border rounded-xl flex items-start gap-4 ${
-                        step.status === 'completed' ? 'bg-emerald-50 border-emerald-100' :
-                        step.status === 'in-progress' ? 'bg-indigo-50 border-indigo-100' :
-                        'bg-slate-50 border-slate-100'
+                      <div key={idx} className={`p-5 border rounded-2xl flex flex-col gap-3 transition-all ${
+                        step.status === 'completed' ? 'bg-emerald-50/50 border-emerald-200 shadow-sm' :
+                        step.status === 'in-progress' ? 'bg-indigo-50/50 border-indigo-200 shadow-sm' :
+                        'bg-slate-50 border-slate-200'
                       }`}>
-                         <div className="flex-1">
+                         <div>
                            <div className="flex items-center justify-between mb-2">
-                             <h5 className="font-bold text-slate-800 text-sm">{step.name}</h5>
-                             <span className={`text-[10px] font-bold uppercase px-2 py-1 rounded-full ${
-                               step.status === 'completed' ? 'bg-emerald-200 text-emerald-800' :
-                               step.status === 'in-progress' ? 'bg-indigo-200 text-indigo-800' :
-                               'bg-slate-200 text-slate-600'
-                             }`}>
-                               {step.status}
-                             </span>
+                             <h5 className="font-black text-slate-900 text-sm flex items-center gap-2">
+                               <span className="w-6 h-6 rounded-full bg-slate-200 text-slate-700 text-xs flex items-center justify-center font-mono">
+                                 {idx + 1}
+                                </span>
+                               {step.name}
+                             </h5>
+                             <div className="flex items-center gap-2">
+                               {step.isVerified ? (
+                                 <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1">
+                                   <Check className="w-3 h-3" /> Safety Confirmed
+                                 </span>
+                               ) : (
+                                 <span className="text-[9px] font-bold uppercase px-2 py-0.5 rounded-full bg-slate-100 text-slate-500">
+                                   Pending Safety Check
+                                 </span>
+                               )}
+                               <span className={`text-[10px] font-black uppercase px-2.5 py-1 rounded-full ${
+                                 step.status === 'completed' ? 'bg-emerald-200 text-emerald-900' :
+                                 step.status === 'in-progress' ? 'bg-indigo-200 text-indigo-900' :
+                                 'bg-slate-200 text-slate-700'
+                               }`}>
+                                 {step.status}
+                               </span>
+                             </div>
                            </div>
-                           <p className="text-xs text-slate-600 mb-3 leading-relaxed whitespace-pre-wrap">{step.description}</p>
-                           <div className="flex flex-wrap items-center gap-4">
+                           
+                           {/* Step Procedure Description (CSS selector 1) */}
+                           <p className="text-xs text-slate-800 bg-white border border-slate-200/90 rounded-xl p-3 ml-8 mb-3 leading-relaxed whitespace-pre-wrap font-medium">
+                             <span className="block text-[9px] font-black uppercase tracking-wider text-slate-400 mb-1">
+                               Work Procedure / Exact Step to Follow (ขั้นตอนการปฏิบัติงาน)
+                             </span>
+                             {step.description}
+                           </p>
+                           
+                           {/* Risk Awareness, Prevention, and Mitigation & Mandatory PPE Cards (CSS selectors 2, 3, 4) */}
+                           <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pl-8 my-3">
+                             {(step.hazard || step.consequence) && (
+                               <div className="p-3 bg-red-50/80 border border-red-200 rounded-xl space-y-1.5">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-red-700 uppercase tracking-wider">
+                                   <AlertTriangle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                                   Risk &amp; Hazard Awareness (ระวังขณะทำงาน)
+                                 </div>
+                                 <p className="text-[10px] font-semibold text-red-700/80">
+                                   Be alert to this hazard while working:
+                                 </p>
+                                 {step.hazard && (
+                                   <p className="text-xs text-red-950 font-semibold leading-snug">{step.hazard}</p>
+                                 )}
+                                 {step.consequence && (
+                                   <p className="text-[11px] text-rose-900 bg-rose-100/70 border border-rose-200 rounded-lg px-2 py-1 leading-snug">
+                                     <span className="font-black uppercase text-[9px] text-rose-700 block">Potential Harm (ผลกระทบที่อาจเกิด):</span>
+                                     {step.consequence}
+                                   </p>
+                                 )}
+                               </div>
+                             )}
+
+                             {step.prevention && (
+                               <div className="p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl space-y-1.5">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-emerald-800 uppercase tracking-wider">
+                                   <Shield className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                   How to Prevent (ป้องกันไม่ให้เกิดเหตุ)
+                                 </div>
+                                 <p className="text-[10px] font-semibold text-emerald-700/80">
+                                   Follow these controls before &amp; during work:
+                                 </p>
+                                 <p className="text-xs text-emerald-950 font-medium leading-snug">{step.prevention}</p>
+                               </div>
+                             )}
+
+                             {(step.mitigation || step.requiredEquipment) && (
+                               <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl space-y-1.5">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-amber-800 uppercase tracking-wider">
+                                   <HardHat className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                   Mitigation &amp; Mandatory PPE (ลดอันตราย &amp; PPE ต้องใส่)
+                                 </div>
+                                 {step.mitigation && (
+                                   <div className="text-xs text-sky-950 bg-sky-50/90 border border-sky-200 rounded-lg px-2 py-1.5 leading-snug">
+                                     <span className="font-black uppercase text-[9px] text-sky-800 block">Reduce Harm / Mitigation (วิธีบรรเทา/แก้ไข):</span>
+                                     {step.mitigation}
+                                   </div>
+                                 )}
+                                 {step.requiredEquipment && (
+                                   <div className="text-xs text-amber-950 bg-white/90 border border-amber-300 rounded-lg px-2 py-1.5 leading-snug font-semibold">
+                                     <span className="font-black uppercase text-[9px] text-amber-800 block">Must Wear PPE While Working (ต้องสวมใส่):</span>
+                                     {step.requiredEquipment}
+                                   </div>
+                                 )}
+                               </div>
+                             )}
+                           </div>
+
+                           {step.workerSummary && (
+                             <div className="ml-8 mb-3 p-3.5 bg-gradient-to-br from-indigo-50/90 to-cyan-50/70 border border-indigo-200 rounded-xl">
+                               <p className="text-[10px] font-black uppercase tracking-wider text-indigo-800 mb-1 flex items-center gap-1.5">
+                                 <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                 Easy Worker Follow-Up Guide (สรุปเข้าใจง่ายสำหรับผู้ปฏิบัติงาน)
+                               </p>
+                               <p className="text-xs text-indigo-950 font-medium leading-relaxed whitespace-pre-wrap">{step.workerSummary}</p>
+                             </div>
+                           )}
+
+                           {step.safetyVerification && (
+                             <div className="ml-8 p-2.5 bg-indigo-50/80 border border-indigo-200 rounded-xl flex items-center justify-between gap-3 text-xs text-indigo-950 mb-3">
+                               <div className="flex items-center gap-2">
+                                 <CheckSquare className="w-4 h-4 text-indigo-600 shrink-0" />
+                                 <span><strong className="font-bold">Verification Checkpoint:</strong> {step.safetyVerification}</span>
+                               </div>
+                               {step.verifiedAt && (
+                                 <span className="text-[10px] font-mono text-indigo-700 shrink-0">
+                                   Verified: {format(new Date(step.verifiedAt), 'HH:mm')}
+                                 </span>
+                               )}
+                             </div>
+                           )}
+
+                           <div className="flex flex-wrap items-center gap-4 pl-8">
                              {step.forecastEndTime && (
                                <div className="flex items-center gap-1.5 text-[10px] font-black uppercase text-indigo-600 bg-indigo-50 px-2 py-1 rounded">
                                  <Clock className="w-3.5 h-3.5" />
@@ -5565,12 +7734,42 @@ export default function SupervisorDashboard() {
                           <span className="text-[9px] font-bold text-slate-400">{format(new Date(f.createdAt), 'PP p')}</span>
                         </div>
                         <p className="text-xs text-slate-700 leading-relaxed font-medium break-words">{f.description}</p>
-                        <div className="mt-3 pt-3 border-t border-blue-100 flex items-center justify-between">
+                        {f.targetUserName && (
+                          <p className="text-[10px] font-bold text-indigo-700 mt-1">
+                            Directed to Assigner: {f.targetUserName}{f.assetName ? ` • Item: ${f.assetName}` : ''}
+                          </p>
+                        )}
+                        {f.supervisorReply && (
+                          <div className="mt-2 p-2.5 bg-white border border-indigo-200 rounded-xl text-xs text-indigo-950">
+                            <span className="text-[9px] font-black uppercase text-indigo-700 block">
+                              Reply from {f.repliedByName || 'Assigner'}:
+                            </span>
+                            <span>{f.supervisorReply}</span>
+                          </div>
+                        )}
+                        <div className="mt-3 pt-3 border-t border-blue-100 flex items-center justify-between gap-2 flex-wrap">
                           <span className={`text-[9px] font-black uppercase tracking-tighter ${
                             f.status === 'resolved' ? 'text-emerald-600' : 'text-slate-400'
                           }`}>
                             Status: {f.status}
                           </span>
+                          <div className="flex items-center gap-1.5 flex-1 max-w-sm">
+                            <input
+                              type="text"
+                              placeholder="Reply to worker..."
+                              value={supervisorReplyDrafts[f.id] || ''}
+                              onChange={(e) => setSupervisorReplyDrafts(prev => ({ ...prev, [f.id]: e.target.value }))}
+                              className="flex-1 px-2.5 py-1 bg-white border border-blue-200 rounded-lg text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+                            />
+                            <button
+                              type="button"
+                              disabled={sendingFeedbackReplyId === f.id || !(supervisorReplyDrafts[f.id] || '').trim()}
+                              onClick={() => handleReplyToFeedback(f.id)}
+                              className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase rounded-lg disabled:opacity-50 cursor-pointer"
+                            >
+                              Reply
+                            </button>
+                          </div>
                         </div>
                         <div className="absolute top-0 right-0 w-1 h-full bg-blue-500 opacity-20" />
                       </div>

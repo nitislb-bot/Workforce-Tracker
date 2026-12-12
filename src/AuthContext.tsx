@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { auth, db, handleFirestoreError, OperationType } from './firebase';
+import { auth, db, handleFirestoreError, OperationType, isFirestoreQuotaError, formatErrorMessage, saveLocalCache, loadLocalCache } from './firebase';
 import { useToast } from './ToastContext';
 import { 
   onAuthStateChanged, 
@@ -27,6 +27,7 @@ export interface AppUser {
   steps?: number;
   lastHeartbeat?: string;
   createdAt: string;
+  canViewCertificates?: boolean;
 }
 
 interface AuthContextType {
@@ -41,6 +42,20 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function buildFallbackUser(firebaseUser: FirebaseUser): AppUser {
+  const isAdminEmail =
+    firebaseUser.email?.toLowerCase() === 'nitislb@slb.com' ||
+    firebaseUser.email?.toLowerCase() === 'nitislb@gmail.com';
+  return {
+    uid: firebaseUser.uid,
+    name: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
+    email: firebaseUser.email || '',
+    role: isAdminEmail ? 'admin' : 'worker',
+    status: 'offline',
+    createdAt: new Date().toISOString(),
+  };
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
@@ -49,6 +64,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     let unsubDoc: (() => void) | undefined;
+    let quotaNotified = false;
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser);
@@ -59,12 +75,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       if (firebaseUser) {
+        const cacheKey = `sdx_user_profile_${firebaseUser.uid}`;
+        const cachedUser = loadLocalCache<AppUser>(cacheKey);
+        if (cachedUser) {
+          setAppUser(cachedUser);
+        }
+
         const userRef = doc(db, 'users', firebaseUser.uid);
+        const isAdminEmail = firebaseUser.email?.toLowerCase() === 'nitislb@slb.com' || firebaseUser.email?.toLowerCase() === 'nitislb@gmail.com';
         
         // Auto-register or update admin role
         try {
           const docSnap = await getDoc(userRef);
-          const isAdminEmail = firebaseUser.email?.toLowerCase() === 'nitislb@slb.com' || firebaseUser.email?.toLowerCase() === 'nitislb@gmail.com';
           const isTargetWorker = false;
           
           if (!docSnap.exists()) {
@@ -77,9 +99,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               createdAt: new Date().toISOString(),
             };
             await setDoc(userRef, newUser);
+            saveLocalCache(cacheKey, newUser);
           } else {
-            // If user exists but is the admin email and doesn't have correct role, update it
             const existingData = docSnap.data() as AppUser;
+            saveLocalCache(cacheKey, existingData);
             if (isAdminEmail && existingData.role !== 'admin') {
               await setDoc(userRef, { ...existingData, role: 'admin' }, { merge: true });
             } else if (isTargetWorker && existingData.role !== 'supplier-admin') {
@@ -87,20 +110,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             }
           }
         } catch (error: any) {
-          console.error("Error checking/updating user document:", error);
-          if (error?.message?.includes('offline')) {
-            showToast('Connection issue: Operating in offline mode', 'warning');
+          if (isFirestoreQuotaError(error)) {
+            const fallback = cachedUser || buildFallbackUser(firebaseUser);
+            setAppUser(fallback);
+            setLoading(false);
+            if (!quotaNotified) {
+              quotaNotified = true;
+              showToast('Firestore daily free read quota reached — opened with cached profile.', 'info');
+            }
+          } else {
+            console.error("Error checking/updating user document:", formatErrorMessage(error));
+            if (error?.message?.includes('offline')) {
+              showToast('Connection issue: Operating in offline mode', 'info');
+            }
           }
         }
 
         unsubDoc = onSnapshot(userRef, (docSnap) => {
           if (docSnap.exists()) {
-            setAppUser(docSnap.data() as AppUser);
+            const data = docSnap.data() as AppUser;
+            saveLocalCache(cacheKey, data);
+            setAppUser(data);
           } else {
-            setAppUser(null);
+            setAppUser(cachedUser || buildFallbackUser(firebaseUser));
           }
           setLoading(false);
         }, (error) => {
+          if (isFirestoreQuotaError(error)) {
+            const fallback = loadLocalCache<AppUser>(cacheKey) || buildFallbackUser(firebaseUser);
+            setAppUser(fallback);
+            setLoading(false);
+            if (!quotaNotified) {
+              quotaNotified = true;
+              showToast('Firestore daily free read quota reached — opened with cached profile.', 'info');
+            }
+            return;
+          }
           // Only throw if we are still authenticated (ignore errors caused by signing out)
           if (auth.currentUser) {
             handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
@@ -126,7 +171,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await signInWithPopup(auth, provider);
       showToast('Successfully signed in with Google', 'success');
     } catch (error: any) {
-      console.error("Error signing in with Google", error);
+      console.error("Error signing in with Google:", formatErrorMessage(error));
       if (error.code !== 'auth/cancelled-popup-request' && error.code !== 'auth/popup-closed-by-user') {
         showToast(error.message || 'Failed to sign in with Google', 'error');
       }
@@ -139,7 +184,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await signInWithEmailAndPassword(auth, email, pass);
       showToast('Successfully signed in', 'success');
     } catch (error: any) {
-      console.error("Error signing in with email", error);
+      console.error("Error signing in with email:", formatErrorMessage(error));
       showToast(error.message || 'Failed to sign in', 'error');
       throw error;
     }
@@ -150,7 +195,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await createUserWithEmailAndPassword(auth, email, pass);
       showToast('Account created successfully', 'success');
     } catch (error: any) {
-      console.error("Error signing up with email", error);
+      console.error("Error signing up with email:", formatErrorMessage(error));
       showToast(error.message || 'Failed to create account', 'error');
       throw error;
     }
@@ -161,7 +206,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       await signOut(auth);
       showToast('Successfully signed out', 'info');
     } catch (error: any) {
-      console.error("Error signing out", error);
+      console.error("Error signing out:", formatErrorMessage(error));
       showToast('Failed to sign out', 'error');
     }
   };

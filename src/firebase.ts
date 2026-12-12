@@ -11,22 +11,61 @@ const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(app, { experimentalForceLongPolling: true }, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export function formatErrorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message || error.name;
+  if (typeof error === 'object' && error !== null) {
+    const e = error as Record<string, any>;
+    if (typeof e.message === 'string' && e.message) return e.message;
+    if (typeof e.code === 'number' || typeof e.code === 'string') return `Error code: ${e.code}`;
+    if (typeof e.type === 'string') return `Event: ${e.type}`;
+  }
+  return String(error ?? 'Unknown error');
+}
+
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = formatErrorMessage(error).toLowerCase();
+  const code = typeof error === 'object' && error !== null && 'code' in error ? String((error as any).code).toLowerCase() : '';
+  return (
+    code.includes('resource-exhausted') ||
+    msg.includes('quota limit exceeded') ||
+    msg.includes('quota exceeded') ||
+    msg.includes('free daily read units')
+  );
+}
+
+export function saveLocalCache<T>(key: string, data: T): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(data));
+  } catch {
+    // Ignore storage quota errors (e.g. large photo payloads)
+  }
+}
+
+export function loadLocalCache<T>(key: string): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
 // Validate connection to Firestore as per guidelines
 async function testConnection() {
   try {
-    // Attempting to get a document from the server to verify connectivity
-    // Using a path that might not exist but if we get "permission denied" or "not found", we are online
     await getDocFromServer(doc(db, '_connection_test_', 'check'));
     console.log("Firestore connection verified.");
   } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    if (errorMsg.includes('the client is offline') || errorMsg.includes('unavailable') || errorMsg.includes('Could not reach Cloud Firestore')) {
+    const errorMsg = formatErrorMessage(error);
+    if (isFirestoreQuotaError(error)) {
+      console.warn("Firestore daily free-tier read quota reached; running with cached data fallback.");
+    } else if (errorMsg.includes('the client is offline') || errorMsg.includes('unavailable') || errorMsg.includes('Could not reach Cloud Firestore')) {
       console.error("Firestore is offline or unavailable. The client will operate in offline mode or retry in the background. Please check your internet connection and Firebase configuration.");
     } else if (errorMsg.includes('permission-denied') || errorMsg.includes('insufficient permissions')) {
-      // Permission denied still means we reached the server!
       console.log("Firestore connection verified (received expected permission denial).");
     } else {
-      console.error("Firestore connection initial check failed:", error);
+      console.error("Firestore connection initial check failed:", errorMsg);
     }
   }
 }
@@ -64,6 +103,12 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   // Ignore errors that happen during logout when auth.currentUser becomes null
   if (!auth.currentUser) {
     console.warn('Firestore Error ignored because user is not authenticated:', error);
+    return;
+  }
+
+  // Do not crash the UI if Firestore daily free-tier quota is temporarily exceeded
+  if (isFirestoreQuotaError(error)) {
+    console.warn(`Firestore quota limit reached during ${operationType} on ${path || 'database'}. Using cached data.`);
     return;
   }
 

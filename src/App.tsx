@@ -13,6 +13,7 @@ import SupervisorDashboard from './SupervisorDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider } from './ToastContext';
 import LanguageSwitcher from './components/LanguageSwitcher';
+import MobilePreviewPopup from './components/MobilePreviewPopup';
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, appUser, loading } = useAuth();
@@ -58,6 +59,7 @@ function AppContent() {
   return (
     <Router>
       <LanguageSwitcher />
+      <MobilePreviewPopup />
       <Routes>
         <Route path="/login" element={user && appUser ? <Navigate to="/" /> : <Login />} />
         <Route path="/worker" element={<ProtectedRoute><WorkerDashboard /></ProtectedRoute>} />
@@ -69,8 +71,39 @@ function AppContent() {
 }
 
 export default function App() {
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = React.useState(false);
+
+  React.useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
   return (
     <ErrorBoundary>
+      {mapsQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm flex items-center justify-center gap-3">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+          <button
+            type="button"
+            onClick={() => setMapsQuotaExceeded(false)}
+            className="text-amber-800 hover:text-amber-950 font-semibold text-xs underline shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       <ToastProvider>
         <AuthProvider>
           <AppContent />

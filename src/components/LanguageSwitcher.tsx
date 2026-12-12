@@ -44,7 +44,7 @@ export default function LanguageSwitcher() {
       drag
       dragMomentum={false}
       whileDrag={{ scale: 1.05, opacity: 0.9 }}
-      className="fixed bottom-4 right-4 z-[9999] bg-white rounded-full p-2 py-2 pr-4 shadow-2xl border border-slate-200 flex items-center gap-2 cursor-grab active:cursor-grabbing touch-none"
+      className="fixed bottom-4 right-4 z-[3500] bg-white rounded-full p-2 py-2 pr-4 shadow-2xl border border-slate-200 flex items-center gap-2 cursor-grab active:cursor-grabbing touch-none"
     >
       <div className="bg-cyan-100 p-2 rounded-full text-cyan-600">
         <Globe className="w-5 h-5" />

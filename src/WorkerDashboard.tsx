@@ -1,16 +1,23 @@
 import React, { useEffect, useState, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useAuth, AppUser } from './AuthContext';
 import { useToast } from './ToastContext';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { db, handleFirestoreError, OperationType, formatErrorMessage, saveLocalCache, loadLocalCache } from './firebase';
 import { doc, updateDoc, collection, addDoc, query, where, onSnapshot, or } from 'firebase/firestore';
 import { MapContainer, TileLayer, Marker, Popup, useMap, Polyline, Polygon } from 'react-leaflet';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import { Play, Pause, Square, AlertTriangle, AlertCircle, Calendar as CalendarIcon, CheckCircle, ExternalLink, Clock, Menu, X as CloseIcon, ClipboardList, Wrench, Search, Filter, Minimize2, Maximize2, X, Footprints, Check, MessageSquare, Users, Download, Plus, Camera } from 'lucide-react';
+import { Play, Pause, Square, AlertTriangle, AlertCircle, Calendar as CalendarIcon, CheckCircle, ExternalLink, Clock, Menu, X as CloseIcon, ClipboardList, Wrench, Search, Filter, Minimize2, Maximize2, X, Footprints, Check, MessageSquare, Users, Download, Plus, Camera, User, Shield, ShieldCheck, ShieldAlert, CheckSquare, HardHat, Scan, QrCode, Box, Scale, MapPin, Package, Lock, UserCheck, ZoomIn, Send, Sparkles } from 'lucide-react';
 import { format, differenceInMinutes } from 'date-fns';
 import { motion, AnimatePresence } from 'motion/react';
 import jsPDF from 'jspdf';
 import { toPng } from 'html-to-image';
+import CertificateDashboard from './components/CertificateDashboard';
+import { InventoryScannerModal } from './components/InventoryScannerModal';
+import { InventoryManager } from './components/InventoryManager';
+import { PhotoZoomModal, MobileZoomPanWrapper } from './components/PhotoZoomModal';
+import { InventoryAsset } from './types/inventory';
+import { getAssetPhotos, compressImageToDataUrl, MAX_INVENTORY_PHOTOS } from './utils/imageHelpers';
 
 // Fix for default marker icons in Leaflet with Webpack/Vite
 delete (L.Icon.Default.prototype as any)._getIconUrl;
@@ -33,10 +40,13 @@ interface Task {
   description: string;
   assignedTo: string;
   assignedBy: string;
+  assignedByName?: string;
+  assignedByRole?: string;
   date: string;
   maxDuration?: number;
   status: 'pending' | 'in-progress' | 'completed' | 'verified' | 'rejected';
   createdAt: string;
+  priority?: 'Low' | 'Medium' | 'High';
   startTime?: string;
   endTime?: string;
   startLocation?: { lat: number; lng: number };
@@ -46,11 +56,21 @@ interface Task {
   excelSummary?: string;
   excelChecklist?: string[];
   checkedEquipment?: string[];
+  requiredEquipmentDevices?: string[];
+  workerSafetyVerification?: {
+    verifiedItems: string[];
+    verifiedAt: string;
+    verifiedBy: string;
+    isFullyVerified: boolean;
+    notes?: string;
+    acknowledgedEquipment?: string[];
+  };
   isOutsourced?: boolean;
   assetIds?: string[];
   company?: string;
   steps?: { 
     name: string, 
+    activity?: string,
     description: string, 
     status: 'pending' | 'in-progress' | 'completed', 
     forecastEndTime?: string,
@@ -58,6 +78,16 @@ interface Task {
     situationStatus?: 'Normal' | 'HSE Issue' | 'Quality Issue' | 'Delayed',
     situationNote?: string,
     referenceImage?: string,
+    hazard?: string,
+    consequence?: string,
+    prevention?: string,
+    mitigation?: string,
+    requiredEquipment?: string,
+    safetyVerification?: string,
+    workerSummary?: string,
+    isVerified?: boolean,
+    verifiedAt?: string,
+    verifiedBy?: string,
     situations?: {
       status: 'HSE Issue' | 'Quality Issue' | 'Delayed';
       note: string;
@@ -66,11 +96,31 @@ interface Task {
   }[];
 }
 
-interface Asset {
+interface Asset extends Partial<InventoryAsset> {
   id: string;
   name: string;
   type: string;
+  status: InventoryAsset['status'];
+}
+
+interface FeedbackItem {
+  id: string;
+  userId: string;
+  userName: string;
+  type: string;
+  description: string;
   status: string;
+  taskId?: string;
+  taskTitle?: string;
+  assetId?: string;
+  assetName?: string;
+  targetUserId?: string;
+  targetUserName?: string;
+  supervisorReply?: string;
+  repliedByName?: string;
+  repliedAt?: string;
+  createdAt: string;
+  company?: string;
 }
 
 const LIFESAVING_RULES = [
@@ -160,13 +210,76 @@ export default function WorkerDashboard() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [elapsedMinutes, setElapsedMinutes] = useState(0);
   const [isSidebarOpen, setIsSidebarOpen] = useState(window.innerWidth >= 768);
+  const [allUsers, setAllUsers] = useState<AppUser[]>([]);
   const [activeTab, setActiveTab] = useState('My Assignments');
   const [isMapMinimized, setIsMapMinimized] = useState(true);
   const [isMapClosed, setIsMapClosed] = useState(false);
   const [isMapFullscreen, setIsMapFullscreen] = useState(false);
+  const [filterAssignedToMe, setFilterAssignedToMe] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [showSearch, setShowSearch] = useState(false);
   const [selectedTaskForView, setSelectedTaskForView] = useState<Task | null>(null);
+  const [isInventoryScannerOpen, setIsInventoryScannerOpen] = useState(false);
+  const [selectedAssetForScan, setSelectedAssetForScan] = useState<InventoryAsset | null>(null);
+  const [workerInventorySearch, setWorkerInventorySearch] = useState('');
+
+  const isAssetAssignedToMe = (asset?: Partial<InventoryAsset> | null) => {
+    if (!asset || !appUser) return false;
+    const assignedUid = (asset.physicalCheckAssignedTo || '').trim();
+    const assignedName = (asset.physicalCheckAssignedName || '').trim().toLowerCase();
+    const myName = (appUser.name || '').trim().toLowerCase();
+    if (assignedUid && appUser.uid && assignedUid === appUser.uid) return true;
+    if (!assignedUid && assignedName && myName && assignedName === myName) return true;
+    return false;
+  };
+
+  const hasExplicitOtherAssetAssignee = (asset?: Partial<InventoryAsset> | null) => {
+    if (!asset || !appUser) return false;
+    const assignedUid = (asset.physicalCheckAssignedTo || '').trim();
+    const assignedName = (asset.physicalCheckAssignedName || '').trim().toLowerCase();
+    if (!assignedUid && !assignedName) return false;
+    return !isAssetAssignedToMe(asset);
+  };
+
+  const isTaskAssetAuthorizedForMe = (
+    assetId: string,
+    asset?: Partial<InventoryAsset> | null,
+    taskContext?: Task | null
+  ) => {
+    if (!appUser) return false;
+    // If supervisor explicitly assigned this item to a specific worker, ONLY that worker sees/edits it
+    if (hasExplicitOtherAssetAssignee(asset)) return false;
+    if (isAssetAssignedToMe(asset)) return true;
+    if (
+      taskContext &&
+      taskContext.status !== 'rejected' &&
+      Array.isArray(taskContext.assetIds) &&
+      taskContext.assetIds.includes(assetId) &&
+      ((appUser.uid && taskContext.assignedTo === appUser.uid) ||
+        (!taskContext.assignedTo && appUser.company && taskContext.company === appUser.company))
+    ) {
+      return true;
+    }
+    return tasks.some(
+      (t) =>
+        t.status !== 'rejected' &&
+        Array.isArray(t.assetIds) &&
+        t.assetIds.includes(assetId) &&
+        ((appUser.uid && t.assignedTo === appUser.uid) ||
+          (!t.assignedTo && appUser.company && t.company === appUser.company))
+    );
+  };
+
+  const assignedPhysicalCheckAssets = assets.filter((a) => isTaskAssetAuthorizedForMe(a.id, a));
+  const [selectedDate, setSelectedDate] = useState<Date | null>(null);
   const [taskToComplete, setTaskToComplete] = useState<Task | null>(null);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
+  const [inventoryPhotoViewer, setInventoryPhotoViewer] = useState<{
+    photos: string[];
+    index: number;
+    title: string;
+  } | null>(null);
+  const [uploadingWorkerPhotoId, setUploadingWorkerPhotoId] = useState<string | null>(null);
   const [isSoloCheckModalOpen, setIsSoloCheckModalOpen] = useState(false);
   const [soloTaskToStart, setSoloTaskToStart] = useState<Task | null>(null);
   const [checkedRules, setCheckedRules] = useState<string[]>([]);
@@ -175,12 +288,56 @@ export default function WorkerDashboard() {
   const [isStartingTask, setIsStartingTask] = useState<string | null>(null);
   const [isSafetyConfirmModalOpen, setIsSafetyConfirmModalOpen] = useState(false);
   const [taskForSafetyConfirm, setTaskForSafetyConfirm] = useState<Task | null>(null);
+  const [isSafetyFocusModalOpen, setIsSafetyFocusModalOpen] = useState(false);
+  const [taskForSafetyFocus, setTaskForSafetyFocus] = useState<Task | null>(null);
+
+  const logActivity = async (message: string, type: 'info' | 'warning' | 'error' | 'success' = 'info', taskId?: string) => {
+    try {
+      await addDoc(collection(db, 'system_logs'), {
+        message,
+        type,
+        task: taskId || null,
+        user: appUser?.name || 'Unknown User',
+        timestamp: new Date().toISOString()
+      });
+    } catch (error) {
+      console.error("Error logging activity:", formatErrorMessage(error));
+    }
+  };
   
-  // Feedback states
+  // Feedback & Assigner Reply states
   const [feedbackType, setFeedbackType] = useState('safety');
   const [feedbackDescription, setFeedbackDescription] = useState('');
   const [selectedFeedbackTaskId, setSelectedFeedbackTaskId] = useState('');
   const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+  const [workerFeedbacks, setWorkerFeedbacks] = useState<FeedbackItem[]>([]);
+  const [replyTaskTarget, setReplyTaskTarget] = useState<Task | null>(null);
+  const [taskReplyMessage, setTaskReplyMessage] = useState('');
+  const [isSendingTaskReply, setIsSendingTaskReply] = useState(false);
+
+  const getTaskAssignerInfo = (task?: Task | null) => {
+    if (!task) {
+      return { uid: '', name: 'Admin / Supervisor', roleLabel: 'Admin / Supervisor' };
+    }
+    const assignerUser = allUsers.find((u) => u.uid === task.assignedBy);
+    const name = assignerUser?.name || task.assignedByName || 'Admin / Supervisor';
+    const rawRole = (assignerUser?.role || task.assignedByRole || '').toLowerCase();
+    const roleLabel =
+      rawRole === 'admin'
+        ? 'Admin'
+        : rawRole === 'supervisor'
+        ? 'Supervisor'
+        : rawRole === 'hse-officer'
+        ? 'HSE Officer'
+        : rawRole === 'supplier-admin'
+        ? 'Supplier Admin'
+        : 'Admin / Supervisor';
+    return {
+      uid: task.assignedBy || '',
+      name,
+      roleLabel
+    };
+  };
   
   const watchIdRef = useRef<number | null>(null);
 
@@ -219,7 +376,16 @@ export default function WorkerDashboard() {
   }, [appUser?.status, sessionId]);
 
   useEffect(() => {
-    if (!appUser) return;
+    if (!appUser?.uid) return;
+
+    const cachedTasks = loadLocalCache<Task[]>('sdx_cache_tasks');
+    if (cachedTasks) setTasks(cachedTasks);
+    const cachedZones = loadLocalCache<WorkZone[]>('sdx_cache_workZones');
+    if (cachedZones) setWorkZones(cachedZones);
+    const cachedAssets = loadLocalCache<Asset[]>('sdx_cache_assets');
+    if (cachedAssets) setAssets(cachedAssets);
+    const cachedUsers = loadLocalCache<AppUser[]>('sdx_cache_users');
+    if (cachedUsers) setAllUsers(cachedUsers);
 
     const taskRef = collection(db, 'tasks');
     let q;
@@ -244,26 +410,92 @@ export default function WorkerDashboard() {
     const unsub = onSnapshot(q, (snapshot) => {
       const fetchedTasks = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Task));
       setTasks(fetchedTasks);
+      saveLocalCache('sdx_cache_tasks', fetchedTasks);
     }, (error) => {
       handleFirestoreError(error, OperationType.LIST, 'tasks');
     });
 
     const qZones = query(collection(db, 'workZones'));
     const unsubZones = onSnapshot(qZones, (snapshot) => {
-      setWorkZones(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as WorkZone)));
+      const zones = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as WorkZone));
+      setWorkZones(zones);
+      saveLocalCache('sdx_cache_workZones', zones);
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'workZones'));
 
     const qAssets = query(collection(db, 'assets'));
     const unsubAssets = onSnapshot(qAssets, (snapshot) => {
-      setAssets(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Asset)));
+      const list = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as Asset));
+      setAssets(list);
+      saveLocalCache('sdx_cache_assets', list.map(({ photoUrl, photoUrls, ...rest }) => rest));
     }, (error) => handleFirestoreError(error, OperationType.LIST, 'assets'));
+
+    const qUsers = query(collection(db, 'users'));
+    const unsubUsers = onSnapshot(qUsers, (snapshot) => {
+      const users = snapshot.docs.map(doc => ({ uid: doc.id, ...doc.data() } as AppUser));
+      setAllUsers(users);
+      saveLocalCache('sdx_cache_users', users);
+    }, (error) => handleFirestoreError(error, OperationType.LIST, 'users'));
+
+    const isSupervisorRole =
+      appUser.role === 'admin' ||
+      appUser.role === 'supervisor' ||
+      appUser.role === 'hse-officer' ||
+      appUser.role === 'supplier-admin';
+
+    let unsubFeedback = () => {};
+    if (isSupervisorRole) {
+      const qFeedback = query(collection(db, 'feedback'));
+      unsubFeedback = onSnapshot(qFeedback, (snapshot) => {
+        const list = snapshot.docs
+          .map(d => ({ id: d.id, ...d.data() } as FeedbackItem))
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setWorkerFeedbacks(list);
+      }, (error) => {
+        console.warn('Feedback listener warning:', formatErrorMessage(error));
+      });
+    } else {
+      const byId = new Map<string, FeedbackItem>();
+      const syncMerged = () => {
+        const list = Array.from(byId.values())
+          .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        setWorkerFeedbacks(list);
+      };
+      const unsubSent = onSnapshot(
+        query(collection(db, 'feedback'), where('userId', '==', appUser.uid)),
+        (snapshot) => {
+          snapshot.docs.forEach(d => byId.set(d.id, { id: d.id, ...d.data() } as FeedbackItem));
+          snapshot.docChanges().forEach(change => {
+            if (change.type === 'removed') byId.delete(change.doc.id);
+          });
+          syncMerged();
+        },
+        (error) => console.warn('Feedback listener warning:', formatErrorMessage(error))
+      );
+      const unsubReceived = onSnapshot(
+        query(collection(db, 'feedback'), where('targetUserId', '==', appUser.uid)),
+        (snapshot) => {
+          snapshot.docs.forEach(d => byId.set(d.id, { id: d.id, ...d.data() } as FeedbackItem));
+          snapshot.docChanges().forEach(change => {
+            if (change.type === 'removed') byId.delete(change.doc.id);
+          });
+          syncMerged();
+        },
+        (error) => console.warn('Feedback recipient listener warning:', formatErrorMessage(error))
+      );
+      unsubFeedback = () => {
+        unsubSent();
+        unsubReceived();
+      };
+    }
 
     return () => {
       unsub();
       unsubZones();
       unsubAssets();
+      unsubUsers();
+      unsubFeedback();
     };
-  }, [appUser]);
+  }, [appUser?.uid, appUser?.role, appUser?.company]);
 
   const updateStatus = async (status: AppUser['status'], location?: { lat: number; lng: number; heading?: number | null }, currentSteps?: number) => {
     if (!appUser) return;
@@ -273,7 +505,13 @@ export default function WorkerDashboard() {
         lastHeartbeat: new Date().toISOString()
       };
       if (location) {
-        updateData.location = location;
+        updateData.location = {
+          lat: location.lat,
+          lng: location.lng
+        };
+        if (location.heading !== undefined && location.heading !== null) {
+          updateData.location.heading = location.heading;
+        }
       }
       if (currentSteps !== undefined) {
         updateData.steps = currentSteps;
@@ -301,6 +539,7 @@ export default function WorkerDashboard() {
       setSessionId(sessionRef.id);
       setElapsedMinutes(0);
       setSteps(0);
+      logActivity('Started work shift', 'success');
       showToast('Shift started successfully', 'success');
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, 'workSessions');
@@ -337,9 +576,11 @@ export default function WorkerDashboard() {
             lng: loc.lng,
             heading: loc.heading,
             timestamp: new Date().toISOString()
-          }).catch(e => console.error("Failed to save location history", e));
+          }).catch(e => console.error("Failed to save location history:", formatErrorMessage(e)));
         },
-        (error) => console.error(error),
+        (geoError) => {
+          console.warn('Geolocation watch error:', formatErrorMessage(geoError));
+        },
         { enableHighAccuracy: true, maximumAge: 10000, timeout: 5000 }
       );
     }
@@ -349,6 +590,7 @@ export default function WorkerDashboard() {
     if (window.innerWidth < 768) setIsSidebarOpen(false);
     try {
       await updateStatus('break');
+      logActivity('Started break', 'info');
       showToast('Break started', 'info');
     } catch (error) {
       // Error handled by updateStatus
@@ -370,6 +612,7 @@ export default function WorkerDashboard() {
           status: 'completed'
         });
         setSessionId(null);
+        logActivity('Ended work shift', 'info');
         showToast('Shift ended successfully', 'info');
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, `workSessions/${sessionId}`);
@@ -381,6 +624,7 @@ export default function WorkerDashboard() {
     if (window.innerWidth < 768) setIsSidebarOpen(false);
     try {
       await updateStatus('emergency', currentLocation || undefined);
+      logActivity('TRIGGERED EMERGENCY ALERT', 'error');
       showToast('Emergency alert sent to supervisor!', 'error');
     } catch (error) {
       // Error handled by updateStatus
@@ -390,6 +634,39 @@ export default function WorkerDashboard() {
   const updateTaskStatus = async (taskId: string, status: Task['status'], isSoloTask?: boolean) => {
     if (window.innerWidth < 768) setIsSidebarOpen(false);
     
+    const task = tasks.find(t => t.id === taskId);
+
+    // Enforce safety checklist verification and step execution before completion
+    if (status === 'completed' && task) {
+      if (task.excelChecklist && task.excelChecklist.length > 0) {
+        const verifiedCount = task.workerSafetyVerification?.verifiedItems?.length || 0;
+        if (verifiedCount < task.excelChecklist.length) {
+          showToast(`Safety Checklist Pending: Please verify all ${task.excelChecklist.length} pre-job safety controls (${verifiedCount}/${task.excelChecklist.length} verified)`, 'error');
+          setSelectedTaskForView(task);
+          setTaskToComplete(null);
+          return;
+        }
+      }
+
+      if (task.steps && task.steps.length > 0) {
+        const pendingSteps = task.steps.filter(s => s.status !== 'completed');
+        if (pendingSteps.length > 0) {
+          showToast(`Step Compliance: Please execute and complete all ${task.steps.length} sequential steps (${pendingSteps.length} step(s) pending)`, 'error');
+          setSelectedTaskForView(task);
+          setTaskToComplete(null);
+          return;
+        }
+
+        const unverifiedSteps = task.steps.filter(s => s.safetyVerification && !s.isVerified);
+        if (unverifiedSteps.length > 0) {
+          showToast(`Safety Checkpoints: Please confirm safety verification for all ${unverifiedSteps.length} pending operational step(s)`, 'error');
+          setSelectedTaskForView(task);
+          setTaskToComplete(null);
+          return;
+        }
+      }
+    }
+
     if (status === 'in-progress') setIsStartingTask(taskId);
     
     // Auto-start shift if not already started when marking task as in-progress
@@ -415,17 +692,20 @@ export default function WorkerDashboard() {
       } else if (status === 'completed') {
         updateData.endTime = new Date().toISOString();
         updateData.completionNote = completionNote;
+        updateData.completedAt = new Date().toISOString();
       }
       await updateDoc(doc(db, 'tasks', taskId), updateData);
       
       if (status === 'completed') {
         setTaskToComplete(null);
         setCompletionNote('');
-        showToast('Task marked as completed', 'success');
+        logActivity(`Completed task: ${task?.title || taskId}`, 'success', taskId);
+        showToast('Task completed with full safety compliance verified', 'success');
       }
       if (status === 'in-progress') {
-        setIsSoloCheckModalOpen(false);
         setSoloTaskToStart(null);
+        setIsSoloCheckModalOpen(false);
+        logActivity(`Started task: ${task?.title || taskId}`, 'info', taskId);
         showToast('Task started', 'info');
       }
     } catch (error) {
@@ -435,7 +715,153 @@ export default function WorkerDashboard() {
     }
   };
 
+  const handleToggleChecklistItem = async (taskId: string, item: string) => {
+    const task = tasks.find(t => t.id === taskId);
+    if (!task) return;
+
+    const currentVerified = task.workerSafetyVerification?.verifiedItems || [];
+    const isChecked = currentVerified.includes(item);
+    const updated = isChecked ? currentVerified.filter(i => i !== item) : [...currentVerified, item];
+    const totalChecklist = task.excelChecklist || [];
+    const isFullyVerified = totalChecklist.length > 0 && updated.length >= totalChecklist.length;
+
+    const workerSafetyVerification = {
+      verifiedItems: updated,
+      verifiedAt: new Date().toISOString(),
+      verifiedBy: appUser?.name || 'Worker',
+      isFullyVerified,
+      notes: task.workerSafetyVerification?.notes || ''
+    };
+
+    try {
+      await updateDoc(doc(db, 'tasks', taskId), { workerSafetyVerification });
+      if (selectedTaskForView?.id === taskId) {
+        setSelectedTaskForView({ ...selectedTaskForView, workerSafetyVerification });
+      }
+      if (isFullyVerified) {
+        showToast('All safety controls verified! Ready for safe operation.', 'success');
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+    }
+  };
+
+  const handleVerifyAllChecklist = async (taskId: string) => {
+    const task = tasks.find(t => t.id === taskId);
+    if (!task || !task.excelChecklist) return;
+
+    const workerSafetyVerification = {
+      verifiedItems: [...task.excelChecklist],
+      verifiedAt: new Date().toISOString(),
+      verifiedBy: appUser?.name || 'Worker',
+      isFullyVerified: true,
+      notes: task.workerSafetyVerification?.notes || ''
+    };
+
+    try {
+      await updateDoc(doc(db, 'tasks', taskId), { workerSafetyVerification });
+      if (selectedTaskForView?.id === taskId) {
+        setSelectedTaskForView({ ...selectedTaskForView, workerSafetyVerification });
+      }
+      showToast('All safety controls verified!', 'success');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+    }
+  };
+
+  const handleToggleEquipmentAck = async (taskId: string, item: string) => {
+    const task = tasks.find(t => t.id === taskId);
+    if (!task) return;
+
+    const currentAck = task.workerSafetyVerification?.acknowledgedEquipment || [];
+    const isAck = currentAck.includes(item);
+    const updated = isAck ? currentAck.filter(i => i !== item) : [...currentAck, item];
+
+    const workerSafetyVerification = {
+      verifiedItems: task.workerSafetyVerification?.verifiedItems || [],
+      verifiedAt: task.workerSafetyVerification?.verifiedAt || new Date().toISOString(),
+      verifiedBy: task.workerSafetyVerification?.verifiedBy || (appUser?.name || 'Worker'),
+      isFullyVerified: task.workerSafetyVerification?.isFullyVerified || false,
+      notes: task.workerSafetyVerification?.notes || '',
+      acknowledgedEquipment: updated
+    };
+
+    try {
+      await updateDoc(doc(db, 'tasks', taskId), { workerSafetyVerification });
+      if (selectedTaskForView?.id === taskId) {
+        setSelectedTaskForView({ ...selectedTaskForView, workerSafetyVerification });
+      }
+      showToast(isAck ? `Removed ${item}` : `Donned & confirmed: ${item}`, 'info');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+    }
+  };
+
+  const handleAcknowledgeAllEquipment = async (taskId: string) => {
+    const task = tasks.find(t => t.id === taskId);
+    if (!task) return;
+    const allEquipment = task.checkedEquipment && task.checkedEquipment.length > 0
+      ? task.checkedEquipment
+      : (task.requiredEquipmentDevices || []);
+
+    const workerSafetyVerification = {
+      verifiedItems: task.workerSafetyVerification?.verifiedItems || [],
+      verifiedAt: task.workerSafetyVerification?.verifiedAt || new Date().toISOString(),
+      verifiedBy: task.workerSafetyVerification?.verifiedBy || (appUser?.name || 'Worker'),
+      isFullyVerified: task.workerSafetyVerification?.isFullyVerified || false,
+      notes: task.workerSafetyVerification?.notes || '',
+      acknowledgedEquipment: [...allEquipment]
+    };
+
+    try {
+      await updateDoc(doc(db, 'tasks', taskId), { workerSafetyVerification });
+      if (selectedTaskForView?.id === taskId) {
+        setSelectedTaskForView({ ...selectedTaskForView, workerSafetyVerification });
+      }
+      showToast('All required PPE & Safety Devices confirmed equipped!', 'success');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+    }
+  };
+
+  const handleVerifyStepSafety = async (taskId: string, stepIndex: number) => {
+    const task = tasks.find(t => t.id === taskId);
+    if (!task || !task.steps) return;
+
+    const updatedSteps = [...task.steps];
+    const currentStep = updatedSteps[stepIndex];
+    const newVerifiedState = !currentStep.isVerified;
+
+    updatedSteps[stepIndex] = {
+      ...currentStep,
+      isVerified: newVerifiedState,
+      verifiedAt: newVerifiedState ? new Date().toISOString() : undefined,
+      verifiedBy: newVerifiedState ? (appUser?.name || 'Worker') : undefined
+    };
+
+    try {
+      await updateDoc(doc(db, 'tasks', taskId), { steps: updatedSteps });
+      showToast(newVerifiedState ? `Step ${stepIndex + 1} safety confirmed` : `Step ${stepIndex + 1} safety unverified`, 'info');
+      if (selectedTaskForView?.id === taskId) {
+        setSelectedTaskForView({ ...selectedTaskForView, steps: updatedSteps });
+      }
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, `tasks/${taskId}`);
+    }
+  };
+
   const handleStartTask = (task: Task) => {
+    if (window.innerWidth < 768) setIsSidebarOpen(false);
+    if (task.priority === 'High') {
+      setTaskForSafetyFocus(task);
+      setIsSafetyFocusModalOpen(true);
+    } else {
+      proceedWithTaskStart(task);
+    }
+  };
+
+  const proceedWithTaskStart = (task: Task) => {
+    if (window.innerWidth < 768) setIsSidebarOpen(false);
     if (task.isSoloTask) {
       setSoloTaskToStart(task);
       setCheckedRules([]);
@@ -454,11 +880,20 @@ export default function WorkerDashboard() {
     if (!task || !task.steps) return;
     
     const updatedSteps = [...task.steps];
-    updatedSteps[stepIndex].status = newStatus;
+    updatedSteps[stepIndex] = {
+      ...updatedSteps[stepIndex],
+      status: newStatus,
+      // If marking as completed, auto-confirm step safety verification if not already confirmed
+      ...(newStatus === 'completed' && !updatedSteps[stepIndex].isVerified ? {
+        isVerified: true,
+        verifiedAt: new Date().toISOString(),
+        verifiedBy: appUser?.name || 'Worker'
+      } : {})
+    };
     
     try {
       await updateDoc(doc(db, 'tasks', taskId), { steps: updatedSteps });
-      showToast('Step status updated', 'success');
+      showToast(`Step ${stepIndex + 1}: ${newStatus.toUpperCase()}`, 'success');
       
       // Update the selected task view to reflect changes immediately
       if (selectedTaskForView?.id === taskId) {
@@ -611,7 +1046,7 @@ export default function WorkerDashboard() {
       pdf.save(`Task_${task.title.replace(/\s+/g, '_')}.pdf`);
       showToast('PDF downloaded successfully', 'success');
     } catch (err) {
-      console.error('Failed to export PDF:', err);
+      console.error('Failed to export PDF:', formatErrorMessage(err));
       showToast('Failed to export PDF', 'error');
     } finally {
       element.style.maxHeight = originalMaxHeight;
@@ -639,6 +1074,7 @@ export default function WorkerDashboard() {
     try {
       setIsSubmittingFeedback(true);
       const linkedTask = tasks.find(t => t.id === selectedFeedbackTaskId);
+      const assigner = linkedTask ? getTaskAssignerInfo(linkedTask) : null;
       
       await addDoc(collection(db, 'feedback'), {
         userId: appUser.uid,
@@ -648,10 +1084,15 @@ export default function WorkerDashboard() {
         status: 'pending',
         taskId: selectedFeedbackTaskId || '',
         taskTitle: linkedTask?.title || '',
+        ...(assigner ? {
+          targetUserId: assigner.uid || '',
+          targetUserName: `${assigner.name} (${assigner.roleLabel})`
+        } : {}),
         createdAt: new Date().toISOString(),
         company: appUser.company || ''
       });
       
+      logActivity(`Submitted ${feedbackType} report`, 'warning', selectedFeedbackTaskId);
       showToast('Feedback submitted successfully. Your supervisor will be notified.', 'success');
       setFeedbackDescription('');
       setSelectedFeedbackTaskId('');
@@ -662,51 +1103,68 @@ export default function WorkerDashboard() {
     }
   };
 
+  const handleSendTaskAssignerReply = async (task: Task, messageText: string) => {
+    if (!appUser) return;
+    const trimmed = messageText.trim();
+    if (!trimmed) {
+      showToast('Please enter a message to reply to the assigner.', 'warning');
+      return;
+    }
+
+    const assigner = getTaskAssignerInfo(task);
+    setIsSendingTaskReply(true);
+    try {
+      await addDoc(collection(db, 'feedback'), {
+        userId: appUser.uid,
+        userName: appUser.name || 'Worker',
+        type: 'other',
+        description: trimmed,
+        status: 'pending',
+        taskId: task.id,
+        taskTitle: task.title || '',
+        targetUserId: assigner.uid || '',
+        targetUserName: `${assigner.name} (${assigner.roleLabel})`,
+        createdAt: new Date().toISOString(),
+        company: appUser.company || task.company || ''
+      });
+      logActivity(`Replied to assigner (${assigner.name}) on task: ${task.title}`, 'info', task.id);
+      showToast(`Reply sent to ${assigner.name} (${assigner.roleLabel})`, 'success');
+      setTaskReplyMessage('');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, 'feedback');
+      showToast('Failed to send reply to assigner.', 'error');
+    } finally {
+      setIsSendingTaskReply(false);
+    }
+  };
+
   return (
     <div className="flex h-screen bg-slate-50 overflow-hidden relative">
-      {/* Image Preview Modal */}
-      <AnimatePresence>
-        {previewImage && (
-          <motion.div 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 bg-slate-900/90 backdrop-blur-md z-[5000] flex items-center justify-center p-4"
-            onClick={() => setPreviewImage(null)}
-          >
-            <motion.div 
-              initial={{ scale: 0.9, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 0.9, opacity: 0 }}
-              className="relative max-w-5xl w-full h-full flex flex-col"
-              onClick={e => e.stopPropagation()}
-            >
-              <div className="flex justify-end p-4">
-                <button 
-                  onClick={() => setPreviewImage(null)}
-                  className="bg-white/10 hover:bg-white/20 text-white p-3 rounded-full transition-all"
-                >
-                  <X className="w-6 h-6" />
-                </button>
-              </div>
-              <div className="flex-1 flex items-center justify-center overflow-hidden p-4">
-                <img src={previewImage} alt="Reference Preview" className="max-w-full max-h-full object-contain rounded-2xl shadow-2xl border-4 border-white/10" />
-              </div>
-              <div className="p-6 text-center">
-                <p className="text-white font-black uppercase tracking-[0.2em] text-sm [text-shadow:_0_2px_10px_rgb(0_0_0_/_40%)]">Task Reference Guide Photo</p>
-                <p className="text-white/40 text-[10px] mt-1 font-bold uppercase tracking-widest tracking-tighter">Tap outside to close overview</p>
-              </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Zoomable Image & Inventory Photo Modal (Zoom In / Zoom Out / Drag Move) */}
+      {previewImage && (
+        <PhotoZoomModal
+          photos={[previewImage]}
+          initialIndex={0}
+          title="Task Reference Guide Photo"
+          onClose={() => setPreviewImage(null)}
+        />
+      )}
+      {inventoryPhotoViewer && (
+        <PhotoZoomModal
+          photos={inventoryPhotoViewer.photos}
+          initialIndex={inventoryPhotoViewer.index}
+          title={inventoryPhotoViewer.title}
+          onClose={() => setInventoryPhotoViewer(null)}
+        />
+      )}
 
       {/* Mobile Menu Toggle */}
       <button 
         onClick={() => setIsSidebarOpen(!isSidebarOpen)}
-        className="md:hidden absolute top-6 left-6 z-[2000] bg-white p-3 rounded-xl shadow-lg border border-slate-200 text-slate-600"
+        className="md:hidden fixed top-3.5 left-3 z-[1600] bg-white p-2.5 rounded-xl shadow-md border border-slate-200 text-slate-600 cursor-pointer"
+        aria-label="Toggle Menu"
       >
-        {isSidebarOpen ? <CloseIcon className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+        {isSidebarOpen ? <CloseIcon className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
       </button>
 
       {/* Mobile Sidebar Backdrop */}
@@ -721,7 +1179,7 @@ export default function WorkerDashboard() {
       <div className={`
         ${isSidebarOpen ? 'translate-x-0' : '-translate-x-full'}
         md:translate-x-0 transition-transform duration-300 ease-in-out
-        fixed md:relative inset-y-0 left-0 w-80 bg-white border-r border-slate-200 flex flex-col z-[1500] md:z-10
+        fixed md:relative inset-y-0 left-0 w-72 sm:w-80 bg-white border-r border-slate-200 flex flex-col z-[1500] md:z-10
       `}>
         <div className="p-6 border-b border-slate-200">
           <div className="flex items-center gap-3 mb-4">
@@ -774,12 +1232,19 @@ export default function WorkerDashboard() {
           <nav className="space-y-1 px-2">
             {[
               { id: 'My Assignments', icon: ClipboardList, label: 'My Assignments' },
+              { id: 'Assigned Inventory', icon: Package, label: `Assigned Inventory (${assignedPhysicalCheckAssets.length})` },
+              { id: 'Inventory Scanner', icon: Scan, label: 'Inventory Scanner' },
               { id: 'Feedback', icon: MessageSquare, label: 'Feedback' },
+              { id: 'Certificates', icon: ExternalLink, label: 'My Certificates' }
             ].map((item) => (
               <button
                 key={item.id}
                 onClick={() => {
                   setActiveTab(item.id);
+                  setSelectedAssetForScan(null);
+                  if (item.id === 'Inventory Scanner' && assignedPhysicalCheckAssets.length > 0) {
+                    setIsInventoryScannerOpen(true);
+                  }
                   if (window.innerWidth < 768) setIsSidebarOpen(false);
                 }}
                 className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-bold transition-all ${
@@ -805,15 +1270,31 @@ export default function WorkerDashboard() {
       {/* Main Content Area */}
       <div className="flex-1 flex flex-col h-full overflow-hidden relative z-0">
         {/* Header */}
-        <div className="h-20 bg-white border-b border-slate-200 flex items-center justify-between px-8 shrink-0">
-          <div className="flex items-center gap-4">
-            <div className="md:hidden w-10" /> {/* Spacer for mobile menu button */}
-            <div>
-              <h1 className="text-2xl font-black text-slate-900 uppercase tracking-tight">{activeTab}</h1>
-              <p className="text-xs font-bold text-slate-500 uppercase tracking-widest">Worker Dashboard • {format(new Date(), 'MMMM d, yyyy')}</p>
+        <div className="min-h-16 sm:h-20 bg-white border-b border-slate-200 flex items-center justify-between gap-2 px-3 sm:px-8 py-2 sm:py-0 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-4 min-w-0">
+            <div className="md:hidden w-11 shrink-0" /> {/* Spacer for mobile menu button */}
+            <div className="min-w-0">
+              <h1 className="text-base sm:text-2xl font-black text-slate-900 uppercase tracking-tight truncate">{activeTab}</h1>
+              <p className="text-[10px] sm:text-xs font-bold text-slate-500 uppercase tracking-wider truncate">
+                {appUser?.name || 'Worker'} • {format(new Date(), 'MMM d, yyyy')}
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
+             {/* Quick Click to Scan Button */}
+             <button
+               onClick={() => {
+                 if (window.innerWidth < 768) setIsSidebarOpen(false);
+                 setSelectedAssetForScan(null);
+                 setIsInventoryScannerOpen(true);
+               }}
+               className="flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 sm:py-2.5 bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white rounded-xl text-[11px] sm:text-xs font-black uppercase tracking-wider shadow-md shadow-indigo-200 transition-all active:scale-95 cursor-pointer"
+             >
+               <Scan className="w-4 h-4 animate-pulse text-cyan-300" />
+               <span>Scan</span>
+               <span className="hidden sm:inline">Inventory</span>
+             </button>
+
              <div className="hidden sm:flex items-center gap-6 bg-slate-50 px-6 py-2 rounded-xl border border-slate-200">
                <div className="flex flex-col items-center">
                  <div className="flex items-center gap-1">
@@ -839,34 +1320,73 @@ export default function WorkerDashboard() {
         </div>
 
         {/* Tab Content */}
-        <div className="flex-1 overflow-y-auto p-8 bg-slate-50">
+        <div className="flex-1 overflow-y-auto p-3 sm:p-5 md:p-8 bg-slate-50">
           {activeTab === 'My Assignments' && (
             <div className="max-w-5xl mx-auto">
-              <div className="flex items-center justify-between mb-8">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-5 sm:mb-8">
                 <div>
-                  <h2 className="text-xl font-black text-slate-800 uppercase tracking-tight">Active Assignments</h2>
-                  <p className="text-sm font-medium text-slate-500">Manage your daily tasks and work orders</p>
+                  <h2 className="text-lg sm:text-xl font-black text-slate-800 uppercase tracking-tight">Active Assignments</h2>
+                  <p className="text-xs sm:text-sm font-medium text-slate-500">Manage your daily tasks and work orders</p>
                 </div>
-                <div className="flex gap-2">
-                  <button className="p-2 bg-white border border-slate-200 rounded-lg text-slate-400 hover:text-slate-600 shadow-sm">
-                    <Filter className="w-5 h-5" />
+                <div className="flex flex-wrap items-center gap-2">
+                  <button 
+                    onClick={() => setFilterAssignedToMe(!filterAssignedToMe)}
+                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs sm:text-sm font-bold transition-all border shadow-sm cursor-pointer ${
+                      filterAssignedToMe 
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-indigo-200' 
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <User className="w-4 h-4 shrink-0" />
+                    <span>{filterAssignedToMe ? 'My Tasks Only' : 'All Tasks'}</span>
                   </button>
                   <button className="p-2 bg-white border border-slate-200 rounded-lg text-slate-400 hover:text-slate-600 shadow-sm">
-                    <Search className="w-5 h-5" />
+                    <Filter className="w-4 h-4 sm:w-5 sm:h-5" />
+                  </button>
+                  <input
+                    type="date"
+                    value={selectedDate ? format(selectedDate, 'yyyy-MM-dd') : ''}
+                    onChange={(e) => setSelectedDate(e.target.value ? new Date(e.target.value) : null)}
+                    className="p-1.5 sm:p-2 bg-white border border-slate-200 rounded-lg text-slate-500 shadow-sm text-xs sm:text-sm focus:ring-2 focus:ring-indigo-500 outline-none max-w-[140px]"
+                  />
+                  <button 
+                    onClick={() => {
+                      if (showSearch) setSearchQuery('');
+                      setShowSearch(!showSearch);
+                    }}
+                    className={`p-2 border rounded-lg shadow-sm transition-all cursor-pointer ${
+                      showSearch ? 'bg-indigo-50 border-indigo-200 text-indigo-600' : 'bg-white border-slate-200 text-slate-400 hover:text-slate-600'
+                    }`}
+                  >
+                    <Search className="w-4 h-4 sm:w-5 sm:h-5" />
                   </button>
                 </div>
               </div>
 
-              {tasks.length === 0 ? (
+              {showSearch && (
+                <div className="mb-6 animate-in slide-in-from-top-2 duration-200">
+                  <input
+                    type="text"
+                    placeholder="Search by task title or description..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm"
+                  />
+                </div>
+              )}
+
+              {tasks.filter(t => (!filterAssignedToMe || t.assignedTo === appUser?.uid) && (t.title.toLowerCase().includes(searchQuery.toLowerCase()) || (t.description?.toLowerCase() || '').includes(searchQuery.toLowerCase())) && (!selectedDate || t.date === format(selectedDate, 'yyyy-MM-dd'))).length === 0 ? (
                 <div className="bg-white border-2 border-dashed border-slate-200 rounded-3xl p-16 text-center">
                   <ClipboardList className="w-16 h-16 text-slate-200 mx-auto mb-4" />
-                  <h3 className="text-lg font-bold text-slate-800">No tasks assigned</h3>
-                  <p className="text-slate-500 mt-1">You're all caught up! Check back later for new assignments.</p>
+                  <h3 className="text-lg font-bold text-slate-800">No tasks found</h3>
+                  <p className="text-slate-500 mt-1">{filterAssignedToMe ? "You don't have any specific tasks assigned currently." : "There are no tasks assigned at the moment."}</p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                  {tasks.map(task => (
-                    <div key={task.id} className="bg-white rounded-3xl border border-slate-200 p-6 shadow-sm hover:shadow-xl hover:shadow-indigo-100/50 transition-all group">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6">
+                  {tasks
+                    .filter(t => (!filterAssignedToMe || t.assignedTo === appUser?.uid) && (t.title.toLowerCase().includes(searchQuery.toLowerCase()) || (t.description?.toLowerCase() || '').includes(searchQuery.toLowerCase())) && (!selectedDate || t.date === format(selectedDate, 'yyyy-MM-dd')))
+                    .map(task => (
+                    <div key={task.id} className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-6 shadow-sm hover:shadow-xl hover:shadow-indigo-100/50 transition-all group min-w-0">
                       <div className="flex items-start justify-between mb-4">
                         <div className="p-3 bg-indigo-50 rounded-2xl text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white transition-colors">
                           <ClipboardList className="w-6 h-6" />
@@ -883,6 +1403,33 @@ export default function WorkerDashboard() {
                       </div>
                       
                       <h4 className="text-lg font-bold text-slate-900 mb-2">{task.title}</h4>
+                      {(() => {
+                        const assigner = getTaskAssignerInfo(task);
+                        const taskReplies = workerFeedbacks.filter(f => f.taskId === task.id);
+                        return (
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-3 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200">
+                            <div className="flex items-center gap-1.5 min-w-0 text-[11px] font-bold text-slate-700">
+                              <UserCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span className="truncate">
+                                Assigned by: <span className="text-slate-900">{assigner.name}</span>{' '}
+                                <span className="text-indigo-700 font-black">({assigner.roleLabel})</span>
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (window.innerWidth < 768) setIsSidebarOpen(false);
+                                setTaskReplyMessage('');
+                                setReplyTaskTarget(task);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black uppercase tracking-wider shadow-xs cursor-pointer shrink-0 transition-all active:scale-95"
+                            >
+                              <MessageSquare className="w-3 h-3" />
+                              <span>Reply{taskReplies.length > 0 ? ` (${taskReplies.length})` : ''}</span>
+                            </button>
+                          </div>
+                        );
+                      })()}
                       {task.assignedTo === '' ? (
                         <div className="flex items-center gap-2 mb-3 px-2 py-1 bg-indigo-50 border border-indigo-100 rounded-lg inline-flex">
                           <Users className="w-3 h-3 text-indigo-500" />
@@ -895,19 +1442,50 @@ export default function WorkerDashboard() {
                         </div>
                       ) : null}
                       {task.description && (
-                        <p className="text-sm text-slate-500 mb-4 line-clamp-2">
+                        <p className="text-sm text-slate-500 mb-3 line-clamp-2">
                           {task.description}
                         </p>
                       )}
+
+                      {/* Safety and Step Compliance Indicators */}
+                      <div className="flex flex-wrap items-center gap-2 mb-4">
+                        {task.excelChecklist && task.excelChecklist.length > 0 && (
+                          task.workerSafetyVerification?.isFullyVerified ? (
+                            <span className="text-[10px] font-black uppercase text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-xs">
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" /> Safety: Verified
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-black uppercase text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-xs">
+                              <Shield className="w-3.5 h-3.5 text-amber-600" /> Safety: {task.workerSafetyVerification?.verifiedItems?.length || 0}/{task.excelChecklist.length}
+                            </span>
+                          )
+                        )}
+
+                        {task.steps && task.steps.length > 0 && (
+                          <span className="text-[10px] font-black uppercase text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-xs">
+                            <ClipboardList className="w-3.5 h-3.5 text-indigo-600" /> Steps: {task.steps.filter(s => s.status === 'completed').length}/{task.steps.length}
+                          </span>
+                        )}
+
+                        {((task.checkedEquipment && task.checkedEquipment.length > 0) || (task.requiredEquipmentDevices && task.requiredEquipmentDevices.length > 0)) && (
+                          <span className="text-[10px] font-black uppercase text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg flex items-center gap-1.5 shadow-xs">
+                            <HardHat className="w-3.5 h-3.5 text-amber-600" /> PPE: {(task.checkedEquipment || task.requiredEquipmentDevices || []).length} Required
+                          </span>
+                        )}
+                      </div>
                       
                       <button 
-                        onClick={() => setSelectedTaskForView(task)}
-                        className="text-xs font-bold text-indigo-600 hover:text-indigo-700 mb-6 flex items-center gap-1"
+                        onClick={() => {
+                          if (window.innerWidth < 768) setIsSidebarOpen(false);
+                          setSelectedTaskForView(task);
+                        }}
+                        className="w-full sm:w-auto px-3 py-2 bg-indigo-50 hover:bg-indigo-100 rounded-xl text-xs font-bold text-indigo-700 mb-4 sm:mb-6 flex items-center justify-center sm:justify-start gap-1.5 transition-colors cursor-pointer"
                       >
-                        <Search className="w-3 h-3" /> Read Full Detail
+                        <Search className="w-3.5 h-3.5 shrink-0" />
+                        <span>Read Full Detail &amp; Safety Checklist</span>
                       </button>
                       
-                      <div className="flex items-center justify-between pt-6 border-t border-slate-100">
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-4 sm:pt-6 border-t border-slate-100">
                         <div className="flex flex-col">
                           <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest mb-1">Time Tracking</span>
                           {task.status === 'in-progress' ? (
@@ -949,12 +1527,34 @@ export default function WorkerDashboard() {
                           {task.status === 'in-progress' && task.assignedTo === appUser?.uid && (
                             <button 
                               onClick={() => {
-                                const allStepsDone = !task.steps || task.steps.length === 0 || task.steps.every(s => s.status === 'completed');
-                                if (!allStepsDone) {
-                                  showToast('Please complete all project steps before finishing the job', 'warning');
-                                  setSelectedTaskForView(task);
-                                  return;
+                                // Safety Checklist validation
+                                if (task.excelChecklist && task.excelChecklist.length > 0) {
+                                  const verifiedCount = task.workerSafetyVerification?.verifiedItems?.length || 0;
+                                  if (verifiedCount < task.excelChecklist.length) {
+                                    showToast(`Safety Checklist Pending: Verify all ${task.excelChecklist.length} controls in task details before finishing (${verifiedCount}/${task.excelChecklist.length} verified)`, 'warning');
+                                    setSelectedTaskForView(task);
+                                    return;
+                                  }
                                 }
+
+                                // Step Completion & Safety Checkpoints validation
+                                if (task.steps && task.steps.length > 0) {
+                                  const allStepsDone = task.steps.every(s => s.status === 'completed');
+                                  if (!allStepsDone) {
+                                    showToast('Please execute and complete all project steps before finishing the job', 'warning');
+                                    setSelectedTaskForView(task);
+                                    return;
+                                  }
+
+                                  const unverifiedSteps = task.steps.filter(s => s.safetyVerification && !s.isVerified);
+                                  if (unverifiedSteps.length > 0) {
+                                    showToast(`Confirm safety verification checkpoints on all steps before finishing (${unverifiedSteps.length} pending)`, 'warning');
+                                    setSelectedTaskForView(task);
+                                    return;
+                                  }
+                                }
+
+                                if (window.innerWidth < 768) setIsSidebarOpen(false);
                                 setTaskToComplete(task);
                               }}
                               className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl text-sm font-bold transition-all active:scale-95 shadow-lg shadow-emerald-100"
@@ -985,13 +1585,366 @@ export default function WorkerDashboard() {
 
 
 
+          {activeTab === 'Inventory Scanner' && (
+            <div className="max-w-5xl mx-auto space-y-4 sm:space-y-6">
+              <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-8 shadow-xs">
+                <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+                  <div className="flex items-start sm:items-center gap-3 sm:gap-4 min-w-0">
+                    <div className="w-11 h-11 sm:w-14 sm:h-14 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-lg shadow-indigo-100 shrink-0">
+                      <Scan className="w-6 h-6 sm:w-7 sm:h-7" />
+                    </div>
+                    <div className="min-w-0">
+                      <h2 className="text-base sm:text-xl font-black text-slate-900 uppercase tracking-tight leading-tight">
+                        Field Inventory &amp; Customs Scanner
+                      </h2>
+                      <p className="text-xs text-slate-500 font-medium mt-0.5">
+                        Scan physical Barcode / QR tags, verify dimensions, weight, HS Code, and log GPS location
+                      </p>
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-bold">
+                          <UserCheck className="w-3.5 h-3.5 text-emerald-600" />
+                          <span>
+                            Assigned to: {appUser?.name || 'Worker'} ({assignedPhysicalCheckAssets.length})
+                          </span>
+                        </div>
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-bold">
+                          <Clock className="w-3.5 h-3.5 text-amber-600" />
+                          <span>
+                            Pending Check: {assignedPhysicalCheckAssets.filter(a => !(a.physicalCheckedAt || a.cargoCondition)).length}
+                          </span>
+                        </div>
+                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-800 text-[11px] font-bold">
+                          <CheckCircle className="w-3.5 h-3.5 text-teal-600" />
+                          <span>
+                            Completed Done: {assignedPhysicalCheckAssets.filter(a => Boolean(a.physicalCheckedAt || a.cargoCondition)).length}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => {
+                      if (window.innerWidth < 768) setIsSidebarOpen(false);
+                      setSelectedAssetForScan(null);
+                      setIsInventoryScannerOpen(true);
+                    }}
+                    disabled={assignedPhysicalCheckAssets.length === 0}
+                    className="w-full sm:w-auto px-5 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white rounded-2xl text-xs font-black uppercase tracking-wider shadow-lg shadow-indigo-200 flex items-center justify-center gap-2 transition-all active:scale-95 cursor-pointer shrink-0"
+                  >
+                    <Scan className="w-4 h-4" /> Open Scanner Viewfinder
+                  </button>
+                </div>
+              </div>
+
+              {/* Grid of physical-check items assigned strictly to this worker (with mobile Zoom/Move + 4 photos) */}
+              {assignedPhysicalCheckAssets.length === 0 ? (
+                <div className="bg-white rounded-3xl border border-dashed border-slate-300 p-10 text-center space-y-2">
+                  <Lock className="w-10 h-10 text-slate-400 mx-auto" />
+                  <h3 className="text-sm font-black text-slate-800 uppercase tracking-wide">
+                    No Physical Check Items Assigned to Your Name
+                  </h3>
+                  <p className="text-xs text-slate-500 max-w-md mx-auto">
+                    Only inventory items confirmed and assigned to <strong>{appUser?.name || 'your account'}</strong> by a supervisor appear here for Physical Check view and edit.
+                  </p>
+                </div>
+              ) : (
+                <MobileZoomPanWrapper title="Mobile Zoom & Move">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-4">
+                  {assignedPhysicalCheckAssets.map((item) => {
+                    const isCheckCompleted = Boolean(item.physicalCheckedAt || item.cargoCondition);
+                    const isQrScannedOnly = !isCheckCompleted && Boolean(item.lastScannedAt);
+                    const checkedByName = item.physicalCheckedByName || item.scannedByName || item.physicalCheckAssignedName || appUser?.name;
+                    const checkedTimestamp = item.physicalCheckedAt || item.lastScannedAt;
+                    const itemPhotos = getAssetPhotos(item);
+                    let checkedDateLabel = '';
+                    if (checkedTimestamp) {
+                      try {
+                        checkedDateLabel = format(new Date(checkedTimestamp), 'dd MMM yyyy, HH:mm');
+                      } catch {
+                        checkedDateLabel = checkedTimestamp;
+                      }
+                    }
+
+                    const handleQuickSnapForAsset = async (e: React.ChangeEvent<HTMLInputElement>) => {
+                      const files = Array.from(e.target.files || []);
+                      e.target.value = '';
+                      if (files.length === 0) return;
+                      const remaining = MAX_INVENTORY_PHOTOS - itemPhotos.length;
+                      if (remaining <= 0) {
+                        showToast(`Max ${MAX_INVENTORY_PHOTOS} photos allowed per item`, 'error');
+                        return;
+                      }
+                      setUploadingWorkerPhotoId(item.id);
+                      try {
+                        const compressed = await Promise.all(
+                          files.slice(0, remaining).map((f) => compressImageToDataUrl(f))
+                        );
+                        const nextPhotos = [...itemPhotos, ...compressed.filter(Boolean)].slice(
+                          0,
+                          MAX_INVENTORY_PHOTOS
+                        );
+                        const matchingTask = tasks.find(
+                          (t) =>
+                            t.status !== 'rejected' &&
+                            Array.isArray(t.assetIds) &&
+                            t.assetIds.includes(item.id) &&
+                            ((appUser?.uid && t.assignedTo === appUser.uid) ||
+                              (!t.assignedTo && appUser?.company && t.company === appUser.company))
+                        );
+                        await updateDoc(doc(db, 'assets', item.id), {
+                          photoUrls: nextPhotos,
+                          photoUrl: nextPhotos[0] || '',
+                          ...(!item.physicalCheckTaskId && matchingTask?.id
+                            ? { physicalCheckTaskId: matchingTask.id }
+                            : {})
+                        });
+                        showToast(
+                          `Photo saved (${nextPhotos.length}/${MAX_INVENTORY_PHOTOS})`,
+                          'success'
+                        );
+                      } catch (err) {
+                        handleFirestoreError(err, OperationType.UPDATE, `assets/${item.id}`);
+                        showToast('Failed to upload item photo', 'error');
+                      } finally {
+                        setUploadingWorkerPhotoId(null);
+                      }
+                    };
+
+                    return (
+                    <div
+                      key={item.id}
+                      className={`bg-white rounded-2xl border p-3.5 sm:p-4 space-y-3 shadow-xs hover:shadow-md transition-all ${
+                        isCheckCompleted ? 'border-emerald-300' : 'border-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-start gap-3">
+                        <div
+                          onClick={() =>
+                            itemPhotos.length > 0 &&
+                            setInventoryPhotoViewer({
+                              photos: itemPhotos,
+                              index: 0,
+                              title: `${item.itemNumber || item.id} — ${item.name}`
+                            })
+                          }
+                          className={`relative w-16 h-16 rounded-xl bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center ${
+                            itemPhotos.length > 0 ? 'cursor-pointer' : ''
+                          }`}
+                        >
+                          {itemPhotos.length > 0 ? (
+                            <>
+                              <img src={itemPhotos[0]} alt="" className="w-full h-full object-cover" />
+                              <span className="absolute bottom-0.5 right-0.5 px-1 py-0.2 bg-slate-900/80 text-white rounded text-[8px] font-black flex items-center gap-0.5">
+                                <ZoomIn className="w-2.5 h-2.5 text-cyan-300" />
+                                <span>{itemPhotos.length}/4</span>
+                              </span>
+                            </>
+                          ) : (
+                            <Package className="w-7 h-7 text-indigo-500" />
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded border border-indigo-200">
+                              {item.itemNumber || item.id.slice(0, 8)}
+                            </span>
+                            {isCheckCompleted ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[9px] font-black uppercase tracking-wider shadow-2xs">
+                                <CheckCircle className="w-3 h-3" />
+                                <span>Completed Done</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-300 text-[9px] font-black uppercase tracking-wider">
+                                <Clock className="w-3 h-3" />
+                                <span>Pending Check</span>
+                              </span>
+                            )}
+                          </div>
+                          <h4 className="text-xs font-black text-slate-900 break-words mt-1">{item.name}</h4>
+                          <span className="text-[9px] font-bold text-slate-400 uppercase">{item.type}</span>
+                        </div>
+                      </div>
+
+                      {/* Mobile 4-Photo Quick Gallery + Snap Button */}
+                      <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                        {itemPhotos.map((src, pIdx) => (
+                          <button
+                            key={pIdx}
+                            type="button"
+                            onClick={() =>
+                              setInventoryPhotoViewer({
+                                photos: itemPhotos,
+                                index: pIdx,
+                                title: `${item.itemNumber || item.id} — ${item.name}`
+                              })
+                            }
+                            className="w-11 h-11 rounded-lg overflow-hidden border border-slate-300 shrink-0 cursor-pointer"
+                            title="Tap to Zoom In / Out & Move"
+                          >
+                            <img src={src} alt={`Photo ${pIdx + 1}`} className="w-full h-full object-cover" />
+                          </button>
+                        ))}
+                        {itemPhotos.length < MAX_INVENTORY_PHOTOS && (
+                          <label className="px-2.5 h-11 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-dashed border-indigo-300 text-indigo-700 flex items-center gap-1.5 text-[10px] font-black shrink-0 cursor-pointer">
+                            <Camera className="w-3.5 h-3.5" />
+                            <span>
+                              {uploadingWorkerPhotoId === item.id
+                                ? 'Saving...'
+                                : `Snap (${itemPhotos.length}/${MAX_INVENTORY_PHOTOS})`}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/*"
+                              capture="environment"
+                              onChange={handleQuickSnapForAsset}
+                              disabled={uploadingWorkerPhotoId === item.id}
+                              className="hidden"
+                            />
+                          </label>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[11px] font-black">
+                        <UserCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="truncate">Assigned: {appUser?.name || item.physicalCheckAssignedName}</span>
+                      </div>
+
+                      {/* Physical Check Completion Status Banner */}
+                      {isCheckCompleted ? (
+                        <div className="px-2.5 py-2 rounded-xl bg-emerald-50/90 border border-emerald-200 text-emerald-900 text-[10px] space-y-0.5">
+                          <div className="flex items-center justify-between gap-1 font-black uppercase">
+                            <span className="flex items-center gap-1 text-emerald-700">
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              Physical Check Done
+                            </span>
+                            {item.cargoCondition && (
+                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-black ${
+                                item.cargoCondition === 'no-damage'
+                                  ? 'bg-emerald-200/80 text-emerald-900'
+                                  : item.cargoCondition === 'minor-scratches'
+                                  ? 'bg-amber-200/80 text-amber-900'
+                                  : 'bg-rose-200/80 text-rose-900'
+                              }`}>
+                                {item.cargoCondition === 'no-damage'
+                                  ? 'No Damage'
+                                  : item.cargoCondition === 'minor-scratches'
+                                  ? 'Minor Scratches'
+                                  : 'Damaged'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[10px] font-bold text-emerald-800 truncate">
+                            Checked by: {checkedByName}
+                          </div>
+                          {checkedDateLabel && (
+                            <div className="text-[9px] font-mono text-emerald-700">
+                              Done at: {checkedDateLabel}
+                            </div>
+                          )}
+                        </div>
+                      ) : isQrScannedOnly ? (
+                        <div className="px-2.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[10px] space-y-0.5">
+                          <div className="flex items-center gap-1 font-black uppercase text-amber-800">
+                            <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <span>Pending Check (QR Scanned)</span>
+                          </div>
+                          <div className="text-[9px] font-bold text-amber-800 truncate">
+                            QR scanned by {item.scannedByName || appUser?.name} — complete Physical Check checklist
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="px-2.5 py-2 rounded-xl bg-amber-50/70 border border-amber-200 text-amber-900 text-[10px] flex items-center gap-1.5 font-bold">
+                          <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>Pending Check — Not checked by worker yet</span>
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px] bg-slate-50 p-2 rounded-xl">
+                        <div>
+                          <span className="text-[8px] font-bold text-slate-400 uppercase block">Dim</span>
+                          <span className="font-bold text-slate-800 truncate block">{item.dimensions || 'N/A'}</span>
+                        </div>
+                        <div>
+                          <span className="text-[8px] font-bold text-indigo-400 uppercase block">Weight</span>
+                          <span className="font-black text-indigo-900 truncate block">{item.weight || 'N/A'}</span>
+                        </div>
+                      </div>
+
+                      <div className="text-[10px] space-y-1">
+                        {item.hsCode && (
+                          <div className="font-mono text-slate-700">HS: <strong>{item.hsCode}</strong></div>
+                        )}
+                        {item.areaRemark && (
+                          <div className="text-amber-800 truncate">📍 {item.areaRemark}</div>
+                        )}
+                      </div>
+
+                      <button
+                        onClick={() => {
+                          setSelectedAssetForScan(item as any);
+                          setIsInventoryScannerOpen(true);
+                        }}
+                        className={`w-full py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                          isCheckCompleted
+                            ? 'bg-emerald-50 hover:bg-emerald-600 text-emerald-800 hover:text-white border border-emerald-200'
+                            : 'bg-slate-100 hover:bg-indigo-600 hover:text-white text-slate-700'
+                        }`}
+                      >
+                        {isCheckCompleted ? (
+                          <>
+                            <CheckCircle className="w-3.5 h-3.5" />
+                            <span>Checked Done • View / Re-check</span>
+                          </>
+                        ) : (
+                          <>
+                            <Scan className="w-3.5 h-3.5" />
+                            <span>Scan / Physical Check</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    );
+                  })}
+                </div>
+                </MobileZoomPanWrapper>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'Assigned Inventory' && (
+            <div className="max-w-7xl mx-auto">
+              <InventoryManager
+                items={assignedPhysicalCheckAssets as any}
+                workers={allUsers as any}
+                tasks={tasks as any}
+                currentUser={{
+                  uid: appUser?.uid || '',
+                  name: appUser?.name || '',
+                  email: appUser?.email || '',
+                  role: appUser?.role || 'worker',
+                  company: appUser?.company || ''
+                }}
+                initialSearchTerm={workerInventorySearch}
+                showToast={showToast}
+              />
+            </div>
+          )}
+
+          {activeTab === 'Certificates' && (
+            <div className="max-w-5xl mx-auto space-y-8">
+              <CertificateDashboard user={appUser} />
+              {/* Extra space for floating map */}
+              <div className="h-40" />
+            </div>
+          )}
+
           {activeTab === 'Feedback' && (
-            <div className="max-w-5xl mx-auto">
-              <div className="bg-white rounded-3xl border border-slate-200 p-12 text-center">
-                <MessageSquare className="w-16 h-16 text-blue-100 mx-auto mb-6" />
-                <h2 className="text-2xl font-black text-slate-800 uppercase tracking-tight mb-2">QHSE Feedback & Reports</h2>
-                <p className="text-slate-500 max-w-md mx-auto">Submit feedback, report hazards, or request help from your supervisor.</p>
-                <div className="mt-8 max-w-lg mx-auto text-left">
+            <div className="max-w-5xl mx-auto space-y-6">
+              <div className="bg-white rounded-3xl border border-slate-200 p-5 sm:p-10 text-center">
+                <MessageSquare className="w-12 h-12 sm:w-16 sm:h-16 text-blue-100 mx-auto mb-4 sm:mb-6" />
+                <h2 className="text-xl sm:text-2xl font-black text-slate-800 uppercase tracking-tight mb-2">QHSE Feedback &amp; Reports</h2>
+                <p className="text-xs sm:text-sm text-slate-500 max-w-md mx-auto">Submit feedback, report hazards, or message the Admin / Supervisor who assigned your task.</p>
+                <div className="mt-6 sm:mt-8 max-w-lg mx-auto text-left">
                   <div className="mb-4">
                     <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Report Type</label>
                     <select 
@@ -1002,7 +1955,7 @@ export default function WorkerDashboard() {
                       <option value="safety">Safety Hazard</option>
                       <option value="equipment">Equipment Issue</option>
                       <option value="process">Process Improvement</option>
-                      <option value="other">Other Need / Request</option>
+                      <option value="other">Other Need / Reply to Assigner</option>
                     </select>
                   </div>
                   <div className="mb-4">
@@ -1013,25 +1966,30 @@ export default function WorkerDashboard() {
                       className="w-full border-2 border-slate-100 rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all bg-white font-medium text-slate-800"
                     >
                       <option value="">No specific project</option>
-                      {tasks.map(t => (
-                        <option key={t.id} value={t.id}>{t.title}</option>
-                      ))}
+                      {tasks.map(t => {
+                        const assigner = getTaskAssignerInfo(t);
+                        return (
+                          <option key={t.id} value={t.id}>
+                            {t.title} — Assigned by {assigner.name} ({assigner.roleLabel})
+                          </option>
+                        );
+                      })}
                     </select>
                   </div>
                   <div className="mb-6">
-                    <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Description & Need</label>
+                    <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider mb-2">Description &amp; Need</label>
                     <textarea 
                       value={feedbackDescription}
                       onChange={(e) => setFeedbackDescription(e.target.value)}
                       className="w-full border-2 border-slate-100 rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all resize-none font-medium text-slate-800" 
-                      rows={5} 
-                      placeholder="Please describe the issue or what you need help with in detail..."
+                      rows={4} 
+                      placeholder="Please describe the issue or message for your Admin / Supervisor..."
                     />
                   </div>
                   <button 
                     onClick={handleSubmitFeedback}
                     disabled={isSubmittingFeedback}
-                    className="w-full py-4 bg-blue-600 text-white rounded-xl font-bold shadow-lg shadow-blue-100 hover:bg-blue-700 transition-all active:scale-95 text-lg disabled:opacity-50 flex items-center justify-center gap-2"
+                    className="w-full py-3.5 sm:py-4 bg-blue-600 text-white rounded-xl font-bold shadow-lg shadow-blue-100 hover:bg-blue-700 transition-all active:scale-95 text-base sm:text-lg disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     {isSubmittingFeedback ? (
                       <>
@@ -1044,6 +2002,63 @@ export default function WorkerDashboard() {
                   </button>
                 </div>
               </div>
+
+              {workerFeedbacks.length > 0 && (
+                <div className="bg-white rounded-3xl border border-slate-200 p-4 sm:p-6 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm sm:text-base font-black text-slate-800 uppercase tracking-tight">
+                      My Sent Messages &amp; Supervisor Replies
+                    </h3>
+                    <span className="text-[11px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-full">
+                      {workerFeedbacks.length}
+                    </span>
+                  </div>
+                  <div className="space-y-2.5">
+                    {workerFeedbacks.slice(0, 20).map((fb) => (
+                      <div key={fb.id} className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/70 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-indigo-100 text-indigo-800">
+                              {fb.type}
+                            </span>
+                            {fb.targetUserName && (
+                              <span className="text-[10px] font-bold text-slate-600">
+                                To: <strong className="text-slate-900">{fb.targetUserName}</strong>
+                              </span>
+                            )}
+                            {fb.taskTitle && (
+                              <span className="text-[10px] font-bold text-indigo-700 truncate max-w-[220px]">
+                                • {fb.taskTitle}
+                              </span>
+                            )}
+                            {fb.assetName && (
+                              <span className="text-[10px] font-bold text-emerald-700 truncate max-w-[220px]">
+                                • Item: {fb.assetName}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            {fb.createdAt ? format(new Date(fb.createdAt), 'dd MMM HH:mm') : ''}
+                          </span>
+                        </div>
+                        <p className="text-xs sm:text-sm text-slate-800 font-medium whitespace-pre-wrap">{fb.description}</p>
+                        {fb.supervisorReply && (
+                          <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-950 space-y-1">
+                            <div className="flex items-center justify-between text-[10px] font-black uppercase text-emerald-700">
+                              <span>Reply from {fb.repliedByName || 'Supervisor / Admin'}</span>
+                              {fb.repliedAt && (
+                                <span className="font-mono font-normal">{format(new Date(fb.repliedAt), 'dd MMM HH:mm')}</span>
+                              )}
+                            </div>
+                            <p className="font-semibold whitespace-pre-wrap">{fb.supervisorReply}</p>
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              <div className="h-24" />
             </div>
           )}
         </div>
@@ -1052,14 +2067,18 @@ export default function WorkerDashboard() {
       {/* Floating Map (Always visible but can be minimized) */}
       <div className={`
         fixed z-[1000] transition-all duration-500 ease-in-out
-        ${isMapFullscreen ? 'inset-4 w-auto h-auto' : isMapMinimized ? 'bottom-8 right-8 w-72 h-16' : 'bottom-8 right-8 w-[400px] h-[300px] md:w-[500px] md:h-[350px]'}
+        ${isMapFullscreen
+          ? 'inset-3 sm:inset-4 w-auto h-auto rounded-3xl'
+          : isMapMinimized
+          ? 'bottom-3 left-3 w-[180px] h-12 sm:left-auto sm:bottom-8 sm:right-8 sm:w-72 sm:h-16 rounded-2xl sm:rounded-[2.5rem]'
+          : 'bottom-3 inset-x-3 h-[260px] sm:inset-x-auto sm:bottom-8 sm:right-8 sm:w-[420px] md:w-[500px] sm:h-[320px] md:h-[350px] rounded-3xl sm:rounded-[2.5rem]'}
         ${isMapClosed ? 'hidden' : 'block'}
-        bg-white rounded-[2.5rem] shadow-2xl border border-slate-200 overflow-hidden flex flex-col
+        bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col
       `}>
-        <div className="h-14 bg-white border-b border-slate-100 flex items-center justify-between px-6 shrink-0">
+        <div className="h-12 sm:h-14 bg-white border-b border-slate-100 flex items-center justify-between px-3.5 sm:px-6 shrink-0">
           <div className="flex items-center gap-2">
-            <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-xs font-black text-slate-800 uppercase tracking-widest">Live Location</span>
+            <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+            <span className="text-[11px] sm:text-xs font-black text-slate-800 uppercase tracking-wider sm:tracking-widest truncate">Live Location</span>
           </div>
           <div className="flex items-center gap-2">
             {/* Close Button - Red */}
@@ -1149,16 +2168,16 @@ export default function WorkerDashboard() {
         )}
       </div>
       {/* Task Detail Modal */}
-      {selectedTaskForView && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[3000] p-4">
-          <div id={`task-modal-content-${selectedTaskForView.id}`} className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="p-6 border-b border-slate-100 flex items-center justify-between">
-              <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">Task Details</h3>
-              <button onClick={() => setSelectedTaskForView(null)} className="p-2 hover:bg-slate-100 rounded-xl transition-colors pdf-hide">
-                <CloseIcon className="w-6 h-6 text-slate-400" />
+      {selectedTaskForView && createPortal(
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[4000] p-0 sm:p-4">
+          <div id={`task-modal-content-${selectedTaskForView.id}`} className="bg-white rounded-none sm:rounded-3xl shadow-2xl w-full max-w-2xl h-[100dvh] sm:h-auto sm:max-h-[90vh] overflow-hidden flex flex-col">
+            <div className="px-4 py-3.5 sm:p-6 border-b border-slate-100 flex items-center justify-between gap-2 shrink-0">
+              <h3 className="text-base sm:text-xl font-black text-slate-800 uppercase tracking-tight">Task Details &amp; Work Order</h3>
+              <button onClick={() => setSelectedTaskForView(null)} className="p-2 bg-slate-100 sm:bg-transparent hover:bg-slate-200 rounded-xl transition-colors pdf-hide cursor-pointer">
+                <CloseIcon className="w-5 h-5 sm:w-6 sm:h-6 text-slate-500" />
               </button>
             </div>
-            <div className="p-8 overflow-y-auto">
+            <div className="p-4 sm:p-8 overflow-y-auto overflow-x-hidden flex-1">
               <div className="mb-6">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Title</label>
                 <p className="text-lg font-bold text-slate-900">{selectedTaskForView.title}</p>
@@ -1168,25 +2187,242 @@ export default function WorkerDashboard() {
                 <p className="text-sm text-slate-600 leading-relaxed whitespace-pre-wrap">{selectedTaskForView.description}</p>
               </div>
 
+              <div className="mb-6">
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-2">
+                  Assigned By (Task Creator)
+                </label>
+                {(() => {
+                  const assigner = getTaskAssignerInfo(selectedTaskForView);
+                  const taskThread = workerFeedbacks.filter(f => f.taskId === selectedTaskForView.id);
+                  return (
+                    <div className="p-4 rounded-2xl bg-indigo-50/70 border border-indigo-200 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                            <UserCheck className="w-4 h-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <p className="text-xs sm:text-sm font-black text-slate-900 truncate">
+                              {assigner.name}
+                            </p>
+                            <p className="text-[10px] font-black text-indigo-700 uppercase tracking-wider">
+                              {assigner.roleLabel} • Task Creator
+                            </p>
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-bold text-indigo-700 bg-white border border-indigo-200 px-2.5 py-1 rounded-lg">
+                          Reply Directly
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap gap-1.5 pdf-hide">
+                        {[
+                          'Acknowledged — Starting work now',
+                          'Need clarification on task scope',
+                          'Need equipment / PPE support',
+                          'Work completed & ready for inspection'
+                        ].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => setTaskReplyMessage(preset)}
+                            className="px-2.5 py-1 rounded-lg bg-white hover:bg-indigo-100 border border-indigo-200 text-[10px] font-bold text-indigo-800 cursor-pointer transition-colors"
+                          >
+                            {preset}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2 pdf-hide">
+                        <input
+                          type="text"
+                          value={taskReplyMessage}
+                          onChange={(e) => setTaskReplyMessage(e.target.value)}
+                          placeholder={`Reply to ${assigner.name} (${assigner.roleLabel})...`}
+                          className="flex-1 min-w-0 px-3 py-2.5 rounded-xl border border-indigo-200 bg-white text-xs sm:text-sm text-slate-800 focus:ring-2 focus:ring-indigo-500 outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={isSendingTaskReply || !taskReplyMessage.trim()}
+                          onClick={() => handleSendTaskAssignerReply(selectedTaskForView, taskReplyMessage)}
+                          className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer shrink-0 transition-all active:scale-95"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{isSendingTaskReply ? 'Sending...' : 'Send Reply'}</span>
+                        </button>
+                      </div>
+
+                      {taskThread.length > 0 && (
+                        <div className="space-y-2 pt-2 border-t border-indigo-200/70">
+                          <p className="text-[10px] font-black text-indigo-800 uppercase tracking-widest">
+                            Messages with Assigner ({taskThread.length})
+                          </p>
+                          <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                            {taskThread.map((msg) => (
+                              <div key={msg.id} className="p-2.5 rounded-xl bg-white border border-indigo-100 text-xs space-y-1">
+                                <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                                  <span className="font-bold text-slate-800">You → {msg.targetUserName || assigner.name}</span>
+                                  <span className="font-mono">{msg.createdAt ? format(new Date(msg.createdAt), 'dd MMM HH:mm') : ''}</span>
+                                </div>
+                                <p className="text-slate-700 font-medium whitespace-pre-wrap">{msg.description}</p>
+                                {msg.supervisorReply && (
+                                  <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950">
+                                    <span className="text-[10px] font-black uppercase text-emerald-700 block">
+                                      {msg.repliedByName || assigner.name} replied:
+                                    </span>
+                                    <p className="text-xs font-semibold whitespace-pre-wrap">{msg.supervisorReply}</p>
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+              </div>
+
               {selectedTaskForView.assetIds && selectedTaskForView.assetIds.length > 0 && (
                 <div className="mb-6">
-                  <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">Assigned Equipment & Tools</label>
-                  <div className="grid grid-cols-1 gap-2 mt-2">
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">
+                      Assigned Equipment & Inventory Assets
+                    </label>
+                    <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full">
+                      {selectedTaskForView.assetIds.length} item{selectedTaskForView.assetIds.length > 1 ? 's' : ''} assigned
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 mt-2">
                     {selectedTaskForView.assetIds.map(assetId => {
                       const asset = assets.find(a => a.id === assetId);
+                      const canEditAssetPhysicalCheck = isTaskAssetAuthorizedForMe(assetId, asset, selectedTaskForView);
                       return (
-                        <div key={assetId} className="flex items-center gap-3 p-3 bg-indigo-50 border border-indigo-100 rounded-2xl">
-                          <div className="p-2 bg-white rounded-xl text-indigo-600">
-                            <Wrench className="w-4 h-4" />
+                        <div key={assetId} className="p-4 bg-white border-2 border-indigo-100 hover:border-indigo-300 rounded-2xl shadow-xs transition-all space-y-3">
+                          <div className="flex items-start justify-between gap-3 flex-wrap">
+                            <div className="flex items-center gap-3">
+                              <div className="w-12 h-12 rounded-xl bg-slate-100 overflow-hidden shrink-0 border border-slate-200 flex items-center justify-center">
+                                {asset?.photoUrl ? (
+                                  <img src={asset.photoUrl} alt="" className="w-full h-full object-cover" />
+                                ) : (
+                                  <Package className="w-6 h-6 text-indigo-500" />
+                                )}
+                              </div>
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="text-[10px] font-mono font-bold text-indigo-700 bg-indigo-50 px-1.5 py-0.2 rounded border border-indigo-200">
+                                    {asset?.itemNumber || asset?.id.slice(0, 8) || 'N/A'}
+                                  </span>
+                                  <p className="text-sm font-black text-slate-900">{asset?.name || 'Unknown Asset'}</p>
+                                </div>
+                                <p className="text-[10px] font-bold text-indigo-600 uppercase tracking-widest">{asset?.type || 'Equipment'}</p>
+                                <p className="text-[10px] font-bold mt-0.5 flex items-center gap-1 text-slate-600">
+                                  {canEditAssetPhysicalCheck ? (
+                                    <>
+                                      <UserCheck className="w-3 h-3 text-emerald-600" />
+                                      <span className="text-emerald-700">
+                                        Authorized (View &amp; Edit Inventory): {asset?.physicalCheckAssignedName || appUser?.name}
+                                      </span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Lock className="w-3 h-3 text-rose-500" />
+                                      <span className="text-rose-700">
+                                        Physical Check: {asset?.physicalCheckAssignedName ? `Assigned to ${asset.physicalCheckAssignedName}` : 'Unassigned (Supervisor confirm required)'}
+                                      </span>
+                                    </>
+                                  )}
+                                </p>
+                              </div>
+                            </div>
+
+                            {canEditAssetPhysicalCheck ? (
+                              <div className="flex items-center gap-2 flex-wrap shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (asset) {
+                                      setSelectedAssetForScan(asset as any);
+                                      setIsInventoryScannerOpen(true);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-sm flex items-center gap-1.5 transition-all shrink-0 active:scale-95 cursor-pointer"
+                                >
+                                  <Scan className="w-3.5 h-3.5" />
+                                  <span>Click to Scan</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setWorkerInventorySearch(
+                                      asset?.itemNumber || asset?.customsDeclarationNumber || asset?.importCustomsNumber || asset?.name || ''
+                                    );
+                                    setSelectedTaskForView(null);
+                                    setActiveTab('Assigned Inventory');
+                                  }}
+                                  className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black uppercase tracking-wider shadow-sm flex items-center gap-1.5 transition-all shrink-0 active:scale-95 cursor-pointer"
+                                >
+                                  <Package className="w-3.5 h-3.5" />
+                                  <span>View &amp; Edit Inventory</span>
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="px-3 py-1.5 bg-slate-100 text-slate-500 border border-slate-200 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1 shrink-0">
+                                <Lock className="w-3 h-3" />
+                                <span>Restricted</span>
+                              </span>
+                            )}
                           </div>
-                          <div>
-                            <p className="text-sm font-bold text-slate-900">{asset?.name || 'Unknown Asset'}</p>
-                            <p className="text-[10px] font-bold text-indigo-600 uppercase tracking-widest">{asset?.type || 'Equipment'}</p>
+
+                          {/* Dimensions & Weight */}
+                          <div className="grid grid-cols-2 gap-2 text-xs bg-slate-50 p-2.5 rounded-xl border border-slate-100">
+                            <div className="flex items-center gap-1.5">
+                              <Box className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              <div>
+                                <span className="text-[8px] font-bold text-slate-400 block uppercase">Dimension</span>
+                                <span className="font-bold text-slate-800">{asset?.dimensions || 'Not Recorded'}</span>
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <Scale className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                              <div>
+                                <span className="text-[8px] font-bold text-indigo-400 block uppercase">Weight</span>
+                                <span className="font-black text-indigo-900">{asset?.weight || 'Not Recorded'}</span>
+                              </div>
+                            </div>
                           </div>
-                          {selectedTaskForView.status === 'in-progress' && (
-                            <div className="ml-auto flex items-center gap-2">
-                              <span className="text-[9px] font-black text-emerald-600 uppercase tracking-widest">Verified</span>
-                              <Check className="w-4 h-4 text-emerald-500" />
+
+                          {/* Customs & Area Remark */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] bg-slate-50/60 p-2 rounded-xl">
+                            <div className="flex items-center gap-2">
+                              {asset?.hsCode && (
+                                <span className="font-mono font-bold text-slate-700 bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                                  HS: {asset.hsCode}
+                                </span>
+                              )}
+                              {asset?.importCustomsNumber && (
+                                <span className="font-mono text-emerald-800 font-bold">IMP: {asset.importCustomsNumber}</span>
+                              )}
+                              {asset?.exportCustomsNumber && (
+                                <span className="font-mono text-blue-800 font-bold">EXP: {asset.exportCustomsNumber}</span>
+                              )}
+                            </div>
+
+                            {asset?.areaRemark && (
+                              <div className="flex items-center gap-1 text-amber-900 font-medium">
+                                <MapPin className="w-3 h-3 text-amber-600 shrink-0" />
+                                <span>{asset.areaRemark}</span>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Verification Status if scanned */}
+                          {asset?.lastScannedAt && (
+                            <div className="flex items-center justify-between text-[9px] text-emerald-700 font-medium pt-1 border-t border-slate-100">
+                              <span className="flex items-center gap-1">
+                                <Check className="w-3 h-3 text-emerald-500 stroke-[3]" /> Verified by scan: {new Date(asset.lastScannedAt).toLocaleDateString()}
+                              </span>
+                              {asset.scannedByName && <span>({asset.scannedByName})</span>}
                             </div>
                           )}
                         </div>
@@ -1219,54 +2455,218 @@ export default function WorkerDashboard() {
                 </div>
               </div>
 
-              {selectedTaskForView.excelSummary && (
-                <div className="mt-6 p-6 bg-cyan-50 rounded-2xl border border-cyan-100">
-                  <h4 className="text-[10px] font-black text-cyan-700 uppercase tracking-widest mb-2">Hazard Analysis Summary</h4>
-                  <p className="text-sm text-cyan-900 leading-relaxed">{selectedTaskForView.excelSummary}</p>
+              {/* Required Equipment & Safety Devices Section */}
+              {((selectedTaskForView.checkedEquipment && selectedTaskForView.checkedEquipment.length > 0) || (selectedTaskForView.requiredEquipmentDevices && selectedTaskForView.requiredEquipmentDevices.length > 0)) && (
+                <div className="mt-6 p-6 bg-amber-50/90 rounded-3xl border border-amber-200">
+                  <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <div className="p-2 bg-amber-100 rounded-xl text-amber-800">
+                        <HardHat className="w-5 h-5" />
+                      </div>
+                      <div>
+                        <h4 className="text-xs font-black text-amber-950 uppercase tracking-wider">
+                          Required Equipment / Safety Devices (PPE & Devices)
+                        </h4>
+                        <p className="text-[11px] text-amber-800 font-medium">
+                          Inspect & don all mandatory safety gear before entering the work area
+                        </p>
+                      </div>
+                    </div>
+                    
+                    {(() => {
+                      const allReq = selectedTaskForView.checkedEquipment && selectedTaskForView.checkedEquipment.length > 0
+                        ? selectedTaskForView.checkedEquipment
+                        : (selectedTaskForView.requiredEquipmentDevices || []);
+                      const ack = selectedTaskForView.workerSafetyVerification?.acknowledgedEquipment || [];
+                      const allAcked = allReq.length > 0 && allReq.every(item => ack.includes(item));
+                      return (
+                        <div className="flex items-center gap-2">
+                          <span className={`text-[10px] font-black uppercase tracking-wider px-3 py-1 rounded-full border ${
+                            allAcked 
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300' 
+                              : 'bg-amber-200 text-amber-900 border-amber-300'
+                          }`}>
+                            {allAcked ? 'All PPE Equipped' : `Equipped: ${allReq.filter(i => ack.includes(i)).length}/${allReq.length}`}
+                          </span>
+                          <button
+                            onClick={() => handleAcknowledgeAllEquipment(selectedTaskForView.id)}
+                            className="text-[10px] font-black text-amber-900 bg-white hover:bg-amber-100 px-3 py-1.5 rounded-xl border border-amber-300 shadow-xs transition-all uppercase tracking-wider"
+                          >
+                            Equip All
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 mt-4">
+                    {Array.from(new Set([
+                      ...(selectedTaskForView.checkedEquipment || []),
+                      ...(selectedTaskForView.requiredEquipmentDevices || [])
+                    ])).map((item, idx) => {
+                      const isAck = selectedTaskForView.workerSafetyVerification?.acknowledgedEquipment?.includes(item);
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => handleToggleEquipmentAck(selectedTaskForView.id, item)}
+                          className={`p-3 rounded-2xl border text-left flex items-center gap-3 transition-all ${
+                            isAck 
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-950 shadow-xs' 
+                              : 'bg-white border-amber-200 text-slate-800 hover:border-amber-400'
+                          }`}
+                        >
+                          <div className={`w-5 h-5 rounded-lg flex items-center justify-center shrink-0 transition-all ${
+                            isAck ? 'bg-emerald-600 text-white' : 'bg-slate-100 border border-slate-300 text-transparent'
+                          }`}>
+                            <Check className="w-3.5 h-3.5 stroke-[3]" />
+                          </div>
+                          <div className="min-w-0 flex-1">
+                            <p className={`text-xs font-bold truncate ${isAck ? 'text-emerald-950' : 'text-slate-800'}`}>{item}</p>
+                            <span className="text-[9px] font-black text-amber-700 uppercase tracking-tight">Mandatory PPE</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {(selectedTaskForView.excelSummary || (selectedTaskForView.excelChecklist && selectedTaskForView.excelChecklist.length > 0)) && (
+                <div className="mt-6 p-6 bg-cyan-50/80 rounded-3xl border border-cyan-200">
+                  <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                    <h4 className="text-xs font-black text-cyan-900 uppercase tracking-wider flex items-center gap-2">
+                      <ShieldCheck className="w-4 h-4 text-cyan-700" />
+                      HARC Pre-Job Safety Verification Checklist
+                    </h4>
+                    {selectedTaskForView.workerSafetyVerification?.isFullyVerified ? (
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-emerald-100 text-emerald-800 px-3 py-1 rounded-full flex items-center gap-1.5 border border-emerald-300">
+                        <Check className="w-3.5 h-3.5" /> All Safety Controls Verified
+                      </span>
+                    ) : (
+                      <span className="text-[10px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 px-3 py-1 rounded-full flex items-center gap-1.5 border border-amber-300">
+                        <Clock className="w-3.5 h-3.5" /> Verification Pending ({selectedTaskForView.workerSafetyVerification?.verifiedItems?.length || 0}/{(selectedTaskForView.excelChecklist || []).length})
+                      </span>
+                    )}
+                  </div>
+                  
+                  {selectedTaskForView.excelSummary && (
+                    <div className="p-3.5 bg-white/80 rounded-2xl border border-cyan-100 mb-4">
+                      <p className="text-[10px] font-black text-cyan-800 uppercase tracking-widest mb-1 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-cyan-600" /> Hazard Analysis Scope
+                      </p>
+                      <p className="text-xs text-cyan-950 font-medium leading-relaxed whitespace-pre-wrap">{selectedTaskForView.excelSummary}</p>
+                    </div>
+                  )}
                   
                   {selectedTaskForView.excelChecklist && selectedTaskForView.excelChecklist.length > 0 && (
-                    <div className="mt-4">
-                      <h4 className="text-[10px] font-black text-cyan-700 uppercase tracking-widest mb-2">Required Safety Controls</h4>
-                      <div className="space-y-2">
-                        {selectedTaskForView.excelChecklist.map((item, idx) => (
-                          <div key={idx} className="flex items-center gap-2">
-                            <div className={`w-4 h-4 rounded border flex items-center justify-center ${
-                              selectedTaskForView.checkedEquipment?.includes(item) 
-                                ? 'bg-cyan-500 border-cyan-500 text-white' 
-                                : 'bg-white border-cyan-200'
-                            }`}>
-                              {selectedTaskForView.checkedEquipment?.includes(item) && <Check className="w-3 h-3" />}
-                            </div>
-                            <span className="text-xs text-cyan-800">{item}</span>
-                          </div>
-                        ))}
+                    <div className="space-y-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-[10px] font-black text-cyan-900 uppercase tracking-widest">
+                          Worker Verification Checks ({selectedTaskForView.workerSafetyVerification?.verifiedItems?.length || 0} / {selectedTaskForView.excelChecklist.length})
+                        </p>
+                        <button
+                          onClick={() => handleVerifyAllChecklist(selectedTaskForView.id)}
+                          className="text-[10px] font-black text-cyan-700 hover:text-cyan-900 bg-white/90 hover:bg-white px-3 py-1 rounded-lg border border-cyan-200 transition-all uppercase tracking-wider shadow-sm"
+                        >
+                          Verify All Controls
+                        </button>
                       </div>
+
+                      <div className="grid grid-cols-1 gap-2.5">
+                        {selectedTaskForView.excelChecklist.map((item, idx) => {
+                          const isVerified = selectedTaskForView.workerSafetyVerification?.verifiedItems?.includes(item);
+                          const isSupervisorMandated = selectedTaskForView.checkedEquipment?.includes(item);
+                          return (
+                            <div 
+                              key={idx} 
+                              onClick={() => handleToggleChecklistItem(selectedTaskForView.id, item)}
+                              className={`p-3 rounded-2xl border cursor-pointer select-none transition-all flex items-start gap-3 ${
+                                isVerified 
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950' 
+                                  : 'bg-white border-cyan-100 hover:border-cyan-300 text-slate-800'
+                              }`}
+                            >
+                              <div className={`w-5 h-5 rounded-lg flex items-center justify-center shrink-0 mt-0.5 transition-all ${
+                                isVerified ? 'bg-emerald-600 text-white' : 'bg-slate-100 border border-slate-300 text-transparent hover:border-cyan-500'
+                              }`}>
+                                <Check className="w-3.5 h-3.5 stroke-[3]" />
+                              </div>
+                              <div className="flex-1 min-w-0">
+                                <p className={`text-xs font-semibold leading-tight ${isVerified ? 'text-emerald-900 line-through opacity-80' : 'text-slate-800'}`}>
+                                  {item}
+                                </p>
+                                <div className="flex items-center gap-2 mt-1">
+                                  {isVerified && (
+                                    <span className="text-[9px] font-bold uppercase text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
+                                      Verified Safe
+                                    </span>
+                                  )}
+                                  {isSupervisorMandated && (
+                                    <span className="text-[9px] font-bold uppercase text-cyan-700 bg-cyan-100 px-1.5 py-0.5 rounded">
+                                      Supervisor Mandated
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+
+                      {selectedTaskForView.workerSafetyVerification?.verifiedAt && (
+                        <div className="mt-2 text-[10px] text-cyan-800/80 font-medium flex items-center justify-between">
+                          <span>Signed by: <strong>{selectedTaskForView.workerSafetyVerification.verifiedBy}</strong></span>
+                          <span>{format(new Date(selectedTaskForView.workerSafetyVerification.verifiedAt), 'PP p')}</span>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               )}
 
               {selectedTaskForView.steps && selectedTaskForView.steps.length > 0 && (
-                <div className="mt-6 border border-slate-200 rounded-2xl overflow-hidden">
-                  <div className="bg-slate-50 border-b border-slate-200 p-4">
-                    <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest">Task Timeline</h4>
+                <div className="mt-6 border border-slate-200 rounded-3xl overflow-hidden shadow-sm">
+                  <div className="bg-slate-50 border-b border-slate-200 p-4 flex items-center justify-between">
+                    <h4 className="text-xs font-black text-slate-800 uppercase tracking-widest flex items-center gap-2">
+                      <ClipboardList className="w-4 h-4 text-indigo-600" />
+                      Task Steps & Risk Prevention Timeline
+                    </h4>
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">
+                      Completed: {selectedTaskForView.steps.filter(s => s.status === 'completed').length} / {selectedTaskForView.steps.length}
+                    </span>
                   </div>
                   <div className="p-4 space-y-4">
                     {selectedTaskForView.steps.map((step, idx) => (
-                      <div key={idx} className="flex items-start gap-4 p-4 border border-slate-100 rounded-xl bg-white shadow-sm relative">
-                         {step.status === 'completed' && (
-                           <div className="absolute inset-0 bg-emerald-50/50 rounded-xl pointer-events-none" />
-                         )}
-                         <div className="flex-1 z-10">
-                           <div className="flex justify-between items-start mb-2">
-                             <h5 className="font-bold text-slate-800">{step.name}</h5>
+                      <div key={idx} className={`p-4 border rounded-2xl transition-all ${
+                        step.status === 'completed' ? 'bg-emerald-50/40 border-emerald-200' :
+                        step.status === 'in-progress' ? 'bg-indigo-50/40 border-indigo-200' :
+                        'bg-white border-slate-200'
+                      }`}>
+                         <div className="flex-1">
+                           <div className="flex justify-between items-start mb-2 gap-2">
+                             <div className="flex items-start gap-2.5">
+                               <span className="w-6 h-6 rounded-full bg-slate-200 text-slate-700 text-xs flex items-center justify-center font-bold shrink-0 mt-0.5">
+                                 {idx + 1}
+                               </span>
+                               <div>
+                                 <div className="flex items-center gap-2 flex-wrap">
+                                   <h5 className="font-bold text-slate-900 text-sm">{step.activity || step.name}</h5>
+                                   {step.activity && step.name && step.activity !== step.name && (
+                                     <span className="text-[10px] font-black uppercase text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-md">
+                                       {step.name}
+                                     </span>
+                                   )}
+                                 </div>
+                               </div>
+                             </div>
                              <select
                                value={step.status}
                                onChange={(e) => handleUpdateStepStatus(selectedTaskForView.id, idx, e.target.value as 'pending' | 'in-progress' | 'completed')}
-                               className={`text-xs font-bold uppercase tracking-wider rounded-lg px-2 py-1 border-0 focus:ring-2 focus:ring-indigo-500 ${
-                                 step.status === 'completed' ? 'bg-emerald-100 text-emerald-700' :
-                                 step.status === 'in-progress' ? 'bg-indigo-100 text-indigo-700' :
-                                 'bg-slate-100 text-slate-600'
+                               className={`text-xs font-bold uppercase tracking-wider rounded-xl px-3 py-1.5 border-0 focus:ring-2 focus:ring-indigo-500 shadow-sm ${
+                                 step.status === 'completed' ? 'bg-emerald-100 text-emerald-800 font-black' :
+                                 step.status === 'in-progress' ? 'bg-indigo-100 text-indigo-800 font-black' :
+                                 'bg-slate-100 text-slate-700'
                                }`}
                              >
                                <option value="pending">Pending</option>
@@ -1274,17 +2674,129 @@ export default function WorkerDashboard() {
                                <option value="completed">Completed</option>
                              </select>
                            </div>
-                           <p className="text-sm text-slate-600 mb-4 leading-relaxed whitespace-pre-wrap">{step.description}</p>
-                           {step.referenceImage && (
-                             <button 
-                               onClick={() => setPreviewImage(step.referenceImage!)}
-                               className="mb-4 flex items-center gap-2 bg-indigo-50 border border-indigo-100 px-3 py-2 rounded-xl hover:bg-indigo-100 transition-all text-indigo-700 shadow-sm"
-                             >
-                               <Camera className="w-4 h-4" />
-                               <span className="text-[10px] font-black uppercase tracking-widest leading-none">View Reference Photo</span>
-                             </button>
+                           
+                           {step.description && (
+                             <div className="ml-0 sm:ml-8 mb-3 p-3 bg-slate-50 border border-slate-200/90 rounded-xl">
+                               <p className="text-[9px] font-black uppercase tracking-wider text-slate-500 mb-1 flex items-center gap-1.5">
+                                 <ClipboardList className="w-3 h-3 text-indigo-600 shrink-0" />
+                                 Exact HARC Activity Process / Procedure
+                               </p>
+                               <p className="text-xs text-slate-700 font-medium leading-relaxed whitespace-pre-wrap">{step.description}</p>
+                             </div>
                            )}
-                           <div className="flex flex-wrap items-center gap-4">
+
+                           {step.workerSummary && (
+                             <div className="ml-0 sm:ml-8 mb-3 p-3.5 bg-gradient-to-br from-indigo-50/90 to-cyan-50/70 border border-indigo-200 rounded-xl shadow-xs">
+                               <p className="text-[10px] font-black uppercase tracking-wider text-indigo-800 mb-1.5 flex items-center gap-1.5">
+                                 <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                 AI Step-by-Step Guide (Easy Follow-Up)
+                               </p>
+                               <p className="text-xs text-indigo-950 font-semibold leading-relaxed whitespace-pre-wrap">{step.workerSummary}</p>
+                             </div>
+                           )}
+                           
+                           {/* Step HARC Matrix: Hazard, Consequence, Prevention, Mitigation, and Required PPE/Equipment */}
+                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 pl-0 sm:pl-8 mb-3">
+                             {step.hazard && (
+                               <div className="p-3 bg-red-50/80 border border-red-200 rounded-xl">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-red-700 uppercase tracking-wider mb-1">
+                                   <AlertTriangle className="w-3 h-3 text-red-600 shrink-0" />
+                                   Be Aware While Working (อันตรายที่ต้องระวัง)
+                                 </div>
+                                 <p className="text-xs text-red-950 font-medium leading-tight">{step.hazard}</p>
+                               </div>
+                             )}
+
+                             {step.consequence && (
+                               <div className="p-3 bg-rose-50/90 border border-rose-200 rounded-xl">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-rose-800 uppercase tracking-wider mb-1">
+                                   <ShieldAlert className="w-3 h-3 text-rose-600 shrink-0" />
+                                   Potential Harm (ความรุนแรงหากพลาด)
+                                 </div>
+                                 <p className="text-xs text-rose-950 font-medium leading-tight">{step.consequence}</p>
+                               </div>
+                             )}
+
+                             {step.prevention && (
+                               <div className="p-3 bg-emerald-50/80 border border-emerald-200 rounded-xl">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-emerald-800 uppercase tracking-wider mb-1">
+                                   <Shield className="w-3 h-3 text-emerald-600 shrink-0" />
+                                   How to Prevent (ป้องกันไม่ให้เกิดเหตุ)
+                                 </div>
+                                 <p className="text-xs text-emerald-950 font-medium leading-tight">{step.prevention}</p>
+                               </div>
+                             )}
+
+                             {step.mitigation && (
+                               <div className="p-3 bg-sky-50/90 border border-sky-200 rounded-xl">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-sky-800 uppercase tracking-wider mb-1">
+                                   <ShieldCheck className="w-3 h-3 text-sky-600 shrink-0" />
+                                   Mitigation (ลดความรุนแรง/แก้ไขฉุกเฉิน)
+                                 </div>
+                                 <p className="text-xs text-sky-950 font-medium leading-tight">{step.mitigation}</p>
+                               </div>
+                             )}
+
+                             {step.requiredEquipment && (
+                               <div className="p-3 bg-amber-50/80 border border-amber-200 rounded-xl">
+                                 <div className="flex items-center gap-1.5 text-[9px] font-black text-amber-800 uppercase tracking-wider mb-1">
+                                   <HardHat className="w-3 h-3 text-amber-600 shrink-0" />
+                                   Mandatory PPE Must Wear (ต้องสวมใส่ขณะทำงาน)
+                                 </div>
+                                 <p className="text-xs text-amber-950 font-semibold leading-tight">{step.requiredEquipment}</p>
+                               </div>
+                             )}
+                           </div>
+
+                           {/* Interactive Safety Verification Checkpoint */}
+                           {step.safetyVerification && (
+                             <div className="ml-0 sm:ml-8 mb-3 p-3 rounded-xl border transition-all flex items-center justify-between gap-3 flex-wrap bg-indigo-50/70 border-indigo-200">
+                               <div className="flex items-start gap-2.5">
+                                 <CheckSquare className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                                 <div>
+                                   <p className="text-[10px] font-black uppercase tracking-wider text-indigo-700">Safety Verification Checkpoint</p>
+                                   <p className="text-xs text-indigo-950 font-medium">{step.safetyVerification}</p>
+                                   {step.isVerified && step.verifiedAt && (
+                                     <p className="text-[10px] text-emerald-700 font-bold mt-1 flex items-center gap-1">
+                                       <Check className="w-3 h-3" /> Confirmed by {step.verifiedBy || 'Worker'} at {format(new Date(step.verifiedAt), 'HH:mm')}
+                                     </p>
+                                   )}
+                                 </div>
+                               </div>
+                               <button
+                                 onClick={() => handleVerifyStepSafety(selectedTaskForView.id, idx)}
+                                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all shadow-sm flex items-center gap-1.5 ${
+                                   step.isVerified 
+                                     ? 'bg-emerald-600 text-white hover:bg-emerald-700' 
+                                     : 'bg-indigo-600 text-white hover:bg-indigo-700 active:scale-95'
+                                 }`}
+                               >
+                                 {step.isVerified ? (
+                                   <>
+                                     <Check className="w-3.5 h-3.5" /> Checkpoint Verified
+                                   </>
+                                 ) : (
+                                   <>
+                                     <ShieldCheck className="w-3.5 h-3.5" /> Verify Controls Established
+                                   </>
+                                 )}
+                               </button>
+                             </div>
+                           )}
+
+                           {step.referenceImage && (
+                             <div className="pl-0 sm:pl-8 mb-3">
+                               <button 
+                                 onClick={() => setPreviewImage(step.referenceImage!)}
+                                 className="flex items-center gap-2 bg-indigo-50 border border-indigo-100 px-3 py-2 rounded-xl hover:bg-indigo-100 transition-all text-indigo-700 shadow-sm"
+                               >
+                                 <Camera className="w-4 h-4" />
+                                 <span className="text-[10px] font-black uppercase tracking-widest leading-none">View Reference Photo</span>
+                               </button>
+                             </div>
+                           )}
+
+                           <div className="flex flex-wrap items-center gap-2 sm:gap-4 pl-0 sm:pl-8">
                              <div className="flex items-center gap-2 bg-slate-50 border border-slate-100 px-2.5 py-1.5 rounded-lg">
                                <CalendarIcon className="w-3.5 h-3.5 text-slate-400" />
                                <input 
@@ -1374,29 +2886,90 @@ export default function WorkerDashboard() {
                 </div>
               )}
             </div>
-            <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3">
+            <div className="p-3.5 sm:p-6 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row gap-2.5 sm:gap-3 shrink-0">
               <button 
                 onClick={() => exportTaskToPDF(selectedTaskForView)}
-                className="flex-1 py-4 bg-cyan-50 text-cyan-700 border border-cyan-200 rounded-2xl font-bold hover:bg-cyan-100 transition-all active:scale-95 flex items-center justify-center gap-2 pdf-hide"
+                className="flex-1 py-3 sm:py-4 bg-cyan-50 text-cyan-700 border border-cyan-200 rounded-2xl text-xs sm:text-sm font-bold hover:bg-cyan-100 transition-all active:scale-95 flex items-center justify-center gap-2 pdf-hide cursor-pointer"
               >
-                <Download className="w-5 h-5" /> Download PDF
+                <Download className="w-4 h-4 sm:w-5 sm:h-5" /> Download PDF
               </button>
               <button 
                 onClick={() => setSelectedTaskForView(null)}
-                className="flex-1 py-4 bg-slate-800 text-white rounded-2xl font-bold hover:bg-slate-900 transition-all active:scale-95 pdf-hide"
+                className="flex-1 py-3 sm:py-4 bg-slate-800 text-white rounded-2xl text-xs sm:text-sm font-bold hover:bg-slate-900 transition-all active:scale-95 pdf-hide cursor-pointer"
               >
                 Close
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Safety Focus Modal for High Priority Tasks */}
+      {isSafetyFocusModalOpen && taskForSafetyFocus && createPortal(
+        <div className="fixed inset-0 bg-red-900/50 backdrop-blur-md flex items-center justify-center z-[4100] p-0 sm:p-4">
+          <div className="bg-white rounded-none sm:rounded-[2rem] shadow-2xl w-full max-w-lg h-[100dvh] sm:h-auto sm:max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in duration-300 flex flex-col">
+            <div className="p-5 sm:p-8 flex-1">
+              <div className="w-20 h-20 bg-red-100 rounded-3xl flex items-center justify-center mx-auto mb-6">
+                <AlertCircle className="w-10 h-10 text-red-600 animate-pulse" />
+              </div>
+              <h3 className="text-3xl font-black text-slate-800 uppercase tracking-tight mb-2 text-center">Safety Focus</h3>
+              <p className="text-red-500 font-bold mb-6 text-sm text-center uppercase tracking-widest">
+                High Priority Task Alert
+              </p>
+              
+              <div className="mb-8 space-y-4">
+                <p className="text-center text-slate-600 font-medium">Please review these critical <br/>Lifesaving Rules before proceeding:</p>
+                {taskForSafetyFocus.checkedRules && taskForSafetyFocus.checkedRules.length > 0 ? (
+                  <div className="bg-red-50 p-4 rounded-3xl border border-red-100 space-y-3 max-h-[300px] overflow-y-auto">
+                    {taskForSafetyFocus.checkedRules.map(ruleId => {
+                      const rule = LIFESAVING_RULES.find(r => r.id === ruleId) || { label: ruleId, detail: 'Follow all standard safety protocols.' };
+                      return (
+                        <div key={ruleId} className="flex gap-3 bg-white p-4 rounded-xl shadow-sm">
+                          <div className="mt-1"><AlertTriangle className="w-5 h-5 text-red-500" /></div>
+                          <div>
+                            <div className="font-bold text-slate-800">{rule.label}</div>
+                            <div className="text-xs text-slate-500 mt-1">{rule.detail}</div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                ) : (
+                  <div className="bg-slate-50 p-6 rounded-3xl border border-slate-200 text-center text-slate-500 italic text-sm">
+                    No specific lifesaving rules selected for this task.<br/>Standard safety protocols still apply.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex gap-3">
+                <button 
+                  onClick={() => setIsSafetyFocusModalOpen(false)}
+                  className="px-6 py-4 bg-slate-100 text-slate-600 rounded-2xl font-bold hover:bg-slate-200 transition-all active:scale-95"
+                >
+                  Cancel
+                </button>
+                <button 
+                  onClick={() => {
+                    setIsSafetyFocusModalOpen(false);
+                    proceedWithTaskStart(taskForSafetyFocus);
+                  }}
+                  className="flex-1 py-4 bg-red-600 text-white rounded-2xl font-bold hover:bg-red-700 transition-all active:scale-95 shadow-lg shadow-red-100"
+                >
+                  I Understand & Proceed
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>,
+        document.body
       )}
 
       {/* Safety Confirmation Modal */}
-      {isSafetyConfirmModalOpen && taskForSafetyConfirm && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[3000] p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in duration-200">
-            <div className="p-8">
+      {isSafetyConfirmModalOpen && taskForSafetyConfirm && createPortal(
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[4050] p-0 sm:p-4">
+          <div className="bg-white rounded-none sm:rounded-3xl shadow-2xl w-full max-w-lg h-[100dvh] sm:h-auto sm:max-h-[92vh] overflow-y-auto animate-in fade-in zoom-in duration-200">
+            <div className="p-5 sm:p-8">
               <div className="w-16 h-16 bg-amber-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
                 <AlertTriangle className="w-8 h-8 text-amber-600" />
               </div>
@@ -1434,6 +3007,25 @@ export default function WorkerDashboard() {
                       </div>
                     </div>
                   )}
+
+                  {taskForSafetyConfirm.steps && taskForSafetyConfirm.steps.length > 0 && (
+                    <div>
+                      <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-2">Operational Steps & Controls ({taskForSafetyConfirm.steps.length} Steps)</label>
+                      <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
+                        {taskForSafetyConfirm.steps.map((s, idx) => (
+                          <div key={idx} className="p-2 bg-white rounded-xl border border-slate-200 text-xs">
+                            <span className="font-bold text-slate-800">{idx + 1}. {s.name}</span>
+                            {s.prevention && (
+                              <p className="text-[11px] text-emerald-700 mt-0.5"><strong className="font-semibold">Prevention:</strong> {s.prevention}</p>
+                            )}
+                            {s.mitigation && (
+                              <p className="text-[11px] text-amber-700 mt-0.5"><strong className="font-semibold">Mitigation:</strong> {s.mitigation}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
               
@@ -1456,23 +3048,24 @@ export default function WorkerDashboard() {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Solo Task Safety Checklist Modal */}
-      {isSoloCheckModalOpen && soloTaskToStart && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[3000] p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-xl overflow-hidden flex flex-col max-h-[90vh]">
-            <div className="p-6 border-b border-slate-100 flex items-center justify-between bg-cyan-50">
+      {isSoloCheckModalOpen && soloTaskToStart && createPortal(
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[4050] p-0 sm:p-4">
+          <div className="bg-white rounded-none sm:rounded-3xl shadow-2xl w-full max-w-xl h-[100dvh] sm:h-auto sm:max-h-[90vh] overflow-hidden flex flex-col">
+            <div className="p-4 sm:p-6 border-b border-slate-100 flex items-center justify-between bg-cyan-50 shrink-0">
               <div className="flex items-center gap-3">
                 <AlertTriangle className="w-6 h-6 text-cyan-600" />
-                <h3 className="text-xl font-black text-slate-800 uppercase tracking-tight">Solo Safety Check</h3>
+                <h3 className="text-lg sm:text-xl font-black text-slate-800 uppercase tracking-tight">Solo Safety Check</h3>
               </div>
-              <button onClick={() => setIsSoloCheckModalOpen(false)} className="p-2 hover:bg-cyan-100 rounded-xl transition-colors">
+              <button onClick={() => setIsSoloCheckModalOpen(false)} className="p-2 hover:bg-cyan-100 rounded-xl transition-colors cursor-pointer">
                 <CloseIcon className="w-6 h-6 text-slate-400" />
               </button>
             </div>
-            <div className="p-8 overflow-y-auto">
+            <div className="p-4 sm:p-8 overflow-y-auto flex-1">
               <p className="text-sm text-slate-500 mb-6">
                 This is a <span className="font-bold text-slate-800">Solo Task</span>. You must verify the following safety rules and provide comments where necessary before starting.
               </p>
@@ -1508,30 +3101,31 @@ export default function WorkerDashboard() {
                 ))}
               </div>
             </div>
-            <div className="p-6 bg-slate-50 border-t border-slate-100 flex gap-3">
+            <div className="p-4 sm:p-6 bg-slate-50 border-t border-slate-100 flex flex-col sm:flex-row gap-2.5 sm:gap-3 shrink-0">
               <button 
                 onClick={() => setIsSoloCheckModalOpen(false)}
-                className="flex-1 py-4 bg-white text-slate-600 border border-slate-200 rounded-2xl font-bold hover:bg-slate-100 transition-all"
+                className="flex-1 py-3 sm:py-4 bg-white text-slate-600 border border-slate-200 rounded-2xl font-bold hover:bg-slate-100 transition-all cursor-pointer"
               >
                 Cancel
               </button>
               <button 
                 onClick={() => updateTaskStatus(soloTaskToStart.id, 'in-progress', true)}
                 disabled={checkedRules.length < 9}
-                className="flex-1 py-4 bg-indigo-600 text-white rounded-2xl font-bold hover:bg-indigo-700 transition-all active:scale-95 disabled:opacity-50 disabled:active:scale-100 shadow-lg shadow-indigo-100"
+                className="flex-1 py-3 sm:py-4 bg-indigo-600 text-white rounded-2xl font-bold hover:bg-indigo-700 transition-all active:scale-95 disabled:opacity-50 disabled:active:scale-100 shadow-lg shadow-indigo-100 cursor-pointer"
               >
                 {checkedRules.length < 9 ? `Check All Rules (${checkedRules.length}/9)` : 'Start Task'}
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* Complete Task Confirmation Modal */}
-      {taskToComplete && (
-        <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center z-[3000] p-4">
-          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden">
-            <div className="p-8 text-center">
+      {taskToComplete && createPortal(
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[4050] p-3 sm:p-4 overflow-y-auto">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-md overflow-hidden my-auto">
+            <div className="p-5 sm:p-8 text-center">
               <div className="w-20 h-20 bg-emerald-100 rounded-full flex items-center justify-center mx-auto mb-6">
                 <CheckCircle className="w-10 h-10 text-emerald-600" />
               </div>
@@ -1583,8 +3177,146 @@ export default function WorkerDashboard() {
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
+
+      {/* Quick Reply to Task Assigner Modal */}
+      {replyTaskTarget && createPortal(
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[4060] p-0 sm:p-4">
+          <div className="bg-white rounded-none sm:rounded-3xl shadow-2xl w-full max-w-lg h-[100dvh] sm:h-auto sm:max-h-[90vh] overflow-hidden flex flex-col">
+            {(() => {
+              const assigner = getTaskAssignerInfo(replyTaskTarget);
+              const thread = workerFeedbacks.filter(f => f.taskId === replyTaskTarget.id);
+              return (
+                <>
+                  <div className="px-4 py-3.5 sm:p-5 bg-indigo-900 text-white flex items-center justify-between gap-2 shrink-0">
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-black uppercase tracking-tight flex items-center gap-2">
+                        <MessageSquare className="w-4 h-4 text-cyan-300 shrink-0" />
+                        <span className="truncate">Reply to Task Assigner</span>
+                      </h3>
+                      <p className="text-[11px] text-indigo-200 truncate">
+                        To: <strong className="text-white">{assigner.name}</strong> ({assigner.roleLabel})
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setReplyTaskTarget(null)}
+                      className="p-2 bg-white/10 hover:bg-white/20 rounded-xl text-white cursor-pointer shrink-0"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-4 sm:p-5 overflow-y-auto flex-1 space-y-4">
+                    <div className="p-3 rounded-2xl bg-slate-50 border border-slate-200">
+                      <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Work Order / Task</p>
+                      <p className="text-sm font-bold text-slate-900">{replyTaskTarget.title}</p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {[
+                        'Acknowledged — Starting work now',
+                        'Need clarification on task scope',
+                        'Need equipment / PPE support',
+                        'Work completed & ready for inspection'
+                      ].map((preset) => (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setTaskReplyMessage(preset)}
+                          className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-bold text-indigo-800 cursor-pointer"
+                        >
+                          {preset}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-black text-slate-500 uppercase tracking-wider mb-1.5">
+                        Your Message to {assigner.name} ({assigner.roleLabel})
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={taskReplyMessage}
+                        onChange={(e) => setTaskReplyMessage(e.target.value)}
+                        placeholder={`Write reply to ${assigner.name}...`}
+                        className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs sm:text-sm focus:ring-2 focus:ring-indigo-500 outline-none resize-none"
+                      />
+                    </div>
+
+                    {thread.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-slate-100">
+                        <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest">
+                          Previous Messages ({thread.length})
+                        </p>
+                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
+                          {thread.map((msg) => (
+                            <div key={msg.id} className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+                              <div className="flex items-center justify-between text-[10px] text-slate-500">
+                                <span className="font-bold text-slate-800">You → {msg.targetUserName || assigner.name}</span>
+                                <span className="font-mono">{msg.createdAt ? format(new Date(msg.createdAt), 'dd MMM HH:mm') : ''}</span>
+                              </div>
+                              <p className="text-slate-700 font-medium whitespace-pre-wrap">{msg.description}</p>
+                              {msg.supervisorReply && (
+                                <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950">
+                                  <span className="text-[10px] font-black uppercase text-emerald-700 block">
+                                    {msg.repliedByName || assigner.name} replied:
+                                  </span>
+                                  <p className="text-xs font-semibold whitespace-pre-wrap">{msg.supervisorReply}</p>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-3.5 sm:p-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setReplyTaskTarget(null)}
+                      className="flex-1 py-2.5 bg-white border border-slate-200 text-slate-600 rounded-xl text-xs font-bold hover:bg-slate-100 cursor-pointer"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSendingTaskReply || !taskReplyMessage.trim()}
+                      onClick={() => handleSendTaskAssignerReply(replyTaskTarget, taskReplyMessage)}
+                      className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{isSendingTaskReply ? 'Sending...' : 'Send Reply'}</span>
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* Inventory Scanner Modal */}
+      <InventoryScannerModal
+        isOpen={isInventoryScannerOpen}
+        onClose={() => {
+          setIsInventoryScannerOpen(false);
+          setSelectedAssetForScan(null);
+        }}
+        items={assignedPhysicalCheckAssets as any}
+        workerName={appUser?.name || 'Worker'}
+        workerUid={appUser?.uid || ''}
+        workerCompany={appUser?.company || ''}
+        currentUserRole={appUser?.role || 'worker'}
+        workers={allUsers}
+        tasks={tasks as any}
+        showToast={showToast}
+        initialItem={selectedAssetForScan}
+      />
     </div>
   );
 }
